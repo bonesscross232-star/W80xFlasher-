@@ -1,0 +1,332 @@
+package dev.w801.flasher.serial
+
+import android.os.SystemClock
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import java.io.InputStream
+
+/**
+ * Движок прошивки W80x (W801/W806) — оркестрирует фазы протокола ROM-загрузчика
+ * точно в порядке официального tools/wm/flash.py (wm_iot_sdk):
+ *
+ *   подготовка 115200 -> сброс(RTS)+синхронизация 0x1B (5 подряд 'C')
+ *   -> [стирание флеша] -> [смена скорости] -> XMODEM-1K -> reboot + импульс RTS.
+ *
+ * Кадр стирания зависит от объёма флеша платы (2 МБ у W801, 1 МБ у W806)
+ * и передаётся снаружи (см. [flashFile]).
+ *
+ * На время работы фоновый поток чтения монитора приостанавливается
+ * (см. SerialConnection.pauseReader), байты читает движок через [PortReader].
+ *
+ * Отличия от flash.py, добавленные для удобства:
+ *  - автоматический повтор сброса, пока не появится ответ загрузчика;
+ *  - если повышенная скорость не принята — автоматический откат на 115200
+ *    и повторная передача (без повторного стирания);
+ *  - подсказка про кнопку BOOT, если загрузчик не отвечает более 3 с.
+ */
+class FlashEngine(
+    private val conn: SerialConnection,
+    private val log: (String) -> Unit,
+    private val onProgress: (FlashProgress) -> Unit
+) {
+
+    enum class Phase { RESET, SYNC, ERASE, BAUD, TRANSFER, REBOOT, DONE, FAILED }
+
+    data class FlashProgress(
+        val phase: Phase,
+        val message: String = "",
+        val bytesDone: Long = 0,
+        val bytesTotal: Long = 0,
+        val speedBps: Long = 0
+    )
+
+    class FlashException(message: String) : Exception(message)
+
+    private var reader: PortReader? = null
+
+    // ------------------------------------------------------------------ публичные сценарии
+
+    /**
+     * Полная прошивка файла.
+     * @param openStream открывает поток файла прошивки (может вызываться повторно).
+     * @param size размер файла.
+     * @param erase стереть флеш перед передачей (как флаг -e у flash.py).
+     * @param baud скорость передачи (115200 — без смены; 460800/921600/1000000/2000000 — со сменой).
+     * @param eraseCmd кадр полного стирания флеша для этой платы
+     *        (W80xProtocol.ERASE_CMD_2M для W800/W801, ERASE_CMD_1M для W806).
+     */
+    suspend fun flashFile(
+        openStream: () -> InputStream,
+        size: Long,
+        erase: Boolean,
+        baud: Int,
+        eraseCmd: ByteArray
+    ) {
+        begin()
+        try {
+            preparePort()
+            syncWithReset()
+
+            if (erase) eraseFlash(eraseCmd)
+            if (baud != W80xProtocol.BASE_BAUD) switchBaud(baud)
+
+            var ok = attemptTransfer(openStream, size)
+            if (!ok && baud != W80xProtocol.BASE_BAUD) {
+                // повышенная скорость не принята — откат на базовую и повтор
+                log("Скорость $baud не принята — возврат на ${W80xProtocol.BASE_BAUD} и повтор")
+                onProgress(FlashProgress(Phase.SYNC, "Возврат на ${W80xProtocol.BASE_BAUD} бод…"))
+                conn.setBaud(W80xProtocol.BASE_BAUD)
+                delay(100)
+                reader = PortReader(conn.port!!)
+                syncWithReset(20000)
+                ok = attemptTransfer(openStream, size)
+            }
+            if (!ok) throw FlashException("Плата не подтвердила приём файла (XMODEM не завершён)")
+
+            onProgress(FlashProgress(Phase.REBOOT, "Перезагрузка платы…"))
+            log("Команда перезагрузки: ${W80xProtocol.toHex(W80xProtocol.REBOOT_CMD)}")
+            try {
+                conn.write(W80xProtocol.REBOOT_CMD)
+            } catch (e: Exception) {
+                log("Не удалось отправить reboot-команду: ${e.message}")
+            }
+            delay(100)
+            resetPulse()
+
+            onProgress(FlashProgress(Phase.DONE, "Прошивка завершена"))
+            log("Готово! Плата перезагружена с новой прошивкой.")
+        } finally {
+            finish()
+        }
+    }
+
+    /**
+     * Тест связи: сброс + синхронизация + импульс RTS.
+     * @return баннер загрузчика (например, "Secboot V0.6").
+     */
+    suspend fun flashTest(): String {
+        begin()
+        try {
+            preparePort()
+            val banner = syncWithReset()
+            onProgress(FlashProgress(Phase.REBOOT, "Тест завершён — перезагрузка…"))
+            resetPulse()
+            onProgress(FlashProgress(Phase.DONE, "Связь с загрузчиком в порядке"))
+            return banner
+        } finally {
+            finish()
+        }
+    }
+
+    // ------------------------------------------------------------------ фазы
+
+    private fun begin() {
+        conn.pauseReader()
+        val p = conn.port ?: throw FlashException("Порт не подключён")
+        reader = PortReader(p)
+    }
+
+    private fun finish() {
+        try {
+            conn.setRts(false)
+            conn.setDtr(false)
+        } catch (_: Exception) {
+        }
+        conn.resumeReader()
+    }
+
+    private suspend fun preparePort() {
+        onProgress(FlashProgress(Phase.RESET, "Подготовка порта ${W80xProtocol.BASE_BAUD} бод…"))
+        if (conn.currentBaud != W80xProtocol.BASE_BAUD) {
+            conn.setBaud(W80xProtocol.BASE_BAUD)
+            delay(50)
+        }
+        conn.setDtr(false)
+        conn.setRts(false)
+        delay(50)
+    }
+
+    /**
+     * Сброс + синхронизация: как try_reset_device() + sync_device() из flash.py.
+     * Каждый раунд: импульс RTS, ESC-спам, AT+RST, ESC, "reboot", ESC;
+     * затем ждём SYNC_THRESHOLD подряд 'C' (баннер копим для показа).
+     */
+    private suspend fun syncWithReset(totalMs: Long = 45000): String {
+        onProgress(FlashProgress(Phase.SYNC, "Сброс и синхронизация (0x1B каждые 10 мс)…"))
+        log("Ищу загрузчик: сброс RTS + запросы 0x1B (как try_reset_device из flash.py)")
+
+        val rd = reader!!
+        val start = SystemClock.elapsedRealtime()
+        var hintShown = false
+        val banner = StringBuilder()
+
+        while (SystemClock.elapsedRealtime() - start < totalMs) {
+            currentCoroutineContext().ensureActive()
+
+            if (!hintShown && SystemClock.elapsedRealtime() - start > 3000) {
+                log("Ответа пока нет. Если плата не входит в загрузчик сама: удерживайте кнопку BOOT, коротко нажмите RESET и отпустите BOOT.")
+                hintShown = true
+            }
+
+            resetRound(rd)
+
+            var cnt = 0
+            banner.setLength(0)
+            val t0 = SystemClock.elapsedRealtime()
+            while (SystemClock.elapsedRealtime() - t0 < 3000) {
+                currentCoroutineContext().ensureActive()
+                val b = rd.readByte(10)
+                if (b < 0) {
+                    // тишина — продолжаем дёргать загрузчик ESC-ом каждые ~10 мс
+                    conn.write(byteArrayOf(W80xProtocol.ESC.toByte()))
+                    continue
+                }
+                if (b == W80xProtocol.CHAR_C) {
+                    cnt++
+                    if (cnt >= W80xProtocol.SYNC_THRESHOLD) {
+                        val s = banner.toString().trim()
+                        if (s.isNotEmpty()) log("Загрузчик ответил: $s")
+                        log("Синхронизация установлена (получено $cnt символов 'C' подряд)")
+                        onProgress(FlashProgress(Phase.SYNC, "Загрузчик на связи"))
+                        return s
+                    }
+                } else {
+                    cnt = 0
+                    if (b in 0x20..0x7E || b == 0x0A || b == 0x0D) banner.append(b.toChar())
+                }
+            }
+        }
+        throw FlashException(
+            "Не дождался ответа secboot за ${totalMs / 1000} с. Проверьте: кабель и питание платы, " +
+                "что CH340 определён, кнопку BOOT (удерживать при сбросе)."
+        )
+    }
+
+    /** Один раунд попыток сброса — повторяет try_reset_device() из flash.py. */
+    private suspend fun resetRound(rd: PortReader) {
+        conn.setDtr(false)
+        conn.setRts(true)     // сброс
+        delay(10)
+        conn.setDtr(true)
+        conn.setRts(false)    // запуск
+        delay(10)
+        conn.setDtr(false)
+        rd.drain()
+
+        sendEsc(20)
+        // сброс AT-командой — на случай прошивки с AT-интерфейсом
+        try {
+            conn.write("AT+RST\r\n".toByteArray())
+        } catch (_: Exception) {
+        }
+        sendEsc(20)
+        // сброс CLI-командой — на случай SDK-прошивки
+        try {
+            conn.write("reboot\r\n".toByteArray())
+        } catch (_: Exception) {
+        }
+        sendEsc(50)
+    }
+
+    /** Короткий импульс RTS (сброс -> запуск) — как reset_device() из flash.py. */
+    private suspend fun resetPulse() {
+        conn.setDtr(false)
+        conn.setRts(true)
+        delay(10)
+        conn.setDtr(true)
+        conn.setRts(false)
+        delay(10)
+        conn.setDtr(false)
+    }
+
+    private suspend fun sendEsc(ms: Int) {
+        repeat(ms / 10) {
+            try {
+                conn.write(byteArrayOf(W80xProtocol.ESC.toByte()))
+            } catch (_: Exception) {
+                return
+            }
+            delay(10)
+        }
+    }
+
+    /** Стирание флеша: кадр для объёма флеша платы, затем ждём 5 подряд 'C'. */
+    private suspend fun eraseFlash(eraseCmd: ByteArray) {
+        val rd = reader!!
+        onProgress(FlashProgress(Phase.ERASE, "Стирание флеша…"))
+        log("Стирание флеша: ${W80xProtocol.toHex(eraseCmd)}")
+
+        conn.write(eraseCmd)
+        delay(100)          // аналогично empty_read(): вычитываем накопленное
+        rd.drain()
+
+        val start = SystemClock.elapsedRealtime()
+        var cnt = 0
+        var lastSec = -1L
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val b = rd.readByte(100)
+            if (b >= 0) {
+                if (b == W80xProtocol.CHAR_C) {
+                    cnt++
+                    if (cnt >= W80xProtocol.SYNC_THRESHOLD) break
+                } else {
+                    throw FlashException(
+                        "Стирание не удалось: загрузчик ответил байтом 0x%02X".format(b)
+                    )
+                }
+            }
+            val elapsed = SystemClock.elapsedRealtime() - start
+            if (elapsed > 60000) throw FlashException("Таймаут стирания (60 с)")
+            val sec = elapsed / 1000
+            if (sec != lastSec) {
+                lastSec = sec
+                onProgress(FlashProgress(Phase.ERASE, "Стирание… $sec с"))
+            }
+        }
+        log("Флеш стёрт")
+    }
+
+    /** Смена скорости — как use_baudrate() из flash.py: кадр, 20 мс, переключение порта, 20 мс. */
+    private suspend fun switchBaud(baud: Int) {
+        val cmd = W80xProtocol.BAUD_CMDS[baud]
+            ?: throw FlashException("Неподдерживаемая скорость: $baud")
+        onProgress(FlashProgress(Phase.BAUD, "Переключение на $baud бод…"))
+        log("Смена скорости: ${W80xProtocol.toHex(cmd)} -> $baud бод")
+        conn.write(cmd)
+        delay(20)
+        conn.setBaud(baud)
+        delay(20)
+        reader?.drain()
+    }
+
+    /** Одна попытка XMODEM-передачи файла (true при успехе). */
+    private suspend fun attemptTransfer(openStream: () -> InputStream, size: Long): Boolean {
+        val rd = reader!!
+        onProgress(FlashProgress(Phase.TRANSFER, "Передача файла (XMODEM-1K)…"))
+        log("Передача файла: $size байт, XMODEM-1K, блоки 1024 байта, CRC16")
+
+        val start = SystemClock.elapsedRealtime()
+        var lastEmit = 0L
+        val modem = Xmodem1k(
+            readByte = { timeout -> rd.readByte(timeout) },
+            write = { bytes -> conn.write(bytes, 3000) },
+            onProgress = { done, total ->
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastEmit >= 250 || done >= total) {
+                    lastEmit = now
+                    val speed = if (now > start && done > 0) done * 1000 / (now - start) else 0
+                    onProgress(FlashProgress(Phase.TRANSFER, "Передача…", done, total, speed))
+                }
+            }
+        )
+        val stream = try {
+            openStream()
+        } catch (e: Exception) {
+            log("Не удалось открыть файл: ${e.message}")
+            return false
+        }
+        return stream.use { modem.send(it, size) }
+    }
+}

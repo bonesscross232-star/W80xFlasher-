@@ -1,0 +1,423 @@
+package dev.w801.flasher
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import android.os.Bundle
+import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Spinner
+import android.widget.TableRow
+import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import androidx.core.view.isVisible
+import dev.w801.flasher.databinding.ActivityMainBinding
+import dev.w801.flasher.serial.FlashEngine
+import dev.w801.flasher.serial.SerialConnection
+import dev.w801.flasher.serial.W80xProtocol
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var binding: ActivityMainBinding
+    private val model: AppViewModel by viewModels()
+
+    private var selectedDeviceId: Int = -1
+
+    private val filePicker = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri -> uri?.let { model.pickFile(it) } }
+
+    private val detachReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (UsbManager.ACTION_USB_DEVICE_DETACHED == intent.action) {
+                @Suppress("DEPRECATION")
+                val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
+                device?.let { model.serial.handleDetached(it) }
+                model.refreshDevices()
+            }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        binding = ActivityMainBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+
+        setupNavigation()
+        setupConnectionCard()
+        setupFlashCard()
+        setupMonitorCard()
+        observeModel()
+
+        ContextCompat.registerReceiver(
+            this, detachReceiver,
+            IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED),
+            ContextCompat.RECEIVER_EXPORTED
+        )
+
+        // если приложение открылось подключением платы (USB_DEVICE_ATTACHED)
+        model.refreshDevices()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        model.refreshDevices()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        try {
+            unregisterReceiver(detachReceiver)
+        } catch (_: Exception) {
+        }
+    }
+
+    // ------------------------------------------------------------------ навигация
+
+    private fun setupNavigation() {
+        binding.bottomNav.setOnItemSelectedListener { item ->
+            when (item.itemId) {
+                R.id.nav_flash -> {
+                    binding.screenFlash.root.isVisible = true
+                    binding.screenMonitor.root.isVisible = false
+                }
+                R.id.nav_monitor -> {
+                    binding.screenFlash.root.isVisible = false
+                    binding.screenMonitor.root.isVisible = true
+                }
+            }
+            true
+        }
+    }
+
+    // ------------------------------------------------------------------ карточка подключения
+
+    private fun setupConnectionCard() {
+        val card = binding.screenFlash
+
+        // скорость порта монитора
+        setupIntSpinner(
+            card.spinnerPortBaud,
+            intArrayOf(115200, 230400, 460800, 921600),
+            model.monitorBaud
+        ) { model.setMonitorBaud(it) }
+
+        binding.screenFlash.spinnerDevices.onItemSelectedListener =
+            object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?, view: View?, position: Int, id: Long
+                ) {
+                    val items = model.devices.value ?: emptyList()
+                    selectedDeviceId = items.getOrNull(position)?.driver?.device?.deviceId ?: -1
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+
+        card.btnRefreshDevices.setOnClickListener { model.refreshDevices() }
+
+        card.btnConnect.setOnClickListener {
+            if (model.serial.port == null) {
+                val items = model.devices.value ?: emptyList()
+                if (items.isEmpty()) {
+                    model.userMessage.value = "Нет USB-устройств. Подключите плату и нажмите «Обновить»."
+                    return@setOnClickListener
+                }
+                val pos = card.spinnerDevices.selectedItemPosition
+                val item = items.getOrNull(pos) ?: return@setOnClickListener
+                model.connect(item)
+            } else {
+                model.disconnect()
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ карточка прошивки
+
+    private fun setupFlashCard() {
+        val card = binding.screenFlash
+
+        // выбор платы: от неё зависят лимит файла, кадр стирания и таблица LED
+        val boardLabels = Boards.ALL.map { it.displayName }
+        val boardAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, boardLabels)
+        boardAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        card.spinnerBoard.adapter = boardAdapter
+        val boardIdx = Boards.ALL.indexOfFirst { it.id == (model.board.value?.id ?: Boards.W801.id) }
+        card.spinnerBoard.setSelection(if (boardIdx >= 0) boardIdx else 0)
+        card.spinnerBoard.onItemSelectedListener =
+            object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?, view: View?, position: Int, id: Long
+                ) {
+                    val b = Boards.ALL.getOrNull(position) ?: return
+                    if (b.id != model.board.value?.id) model.selectBoard(b.id)
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+
+        card.btnPickFile.setOnClickListener {
+            try {
+                filePicker.launch(arrayOf("*/*"))
+            } catch (_: Exception) {
+                model.userMessage.value = "Не удалось открыть выбор файла"
+            }
+        }
+
+        // скорости передачи: только те, что поддерживает ROM-загрузчик W801
+        setupIntSpinner(card.spinnerFlashBaud, W80xProtocol.FLASH_BAUDS, model.flashBaud) {
+            model.setFlashBaud(it)
+        }
+
+        card.switchErase.isChecked = model.eraseBeforeFlash
+        card.switchErase.setOnCheckedChangeListener { _, checked ->
+            model.setEraseBeforeFlash(checked)
+        }
+
+        card.switchInvertRts.isChecked = model.invertRts
+        card.switchInvertRts.setOnCheckedChangeListener { _, checked ->
+            model.setInvertRts(checked)
+        }
+
+        card.btnTest.setOnClickListener { model.testConnection() }
+        card.btnFlash.setOnClickListener { model.flash() }
+    }
+
+    // ------------------------------------------------------------------ карточка монитора
+
+    private val endingLabels = listOf("LF", "CRLF", "CR", "нет")
+    private val endingValues = listOf("\n", "\r\n", "\r", "")
+
+    private fun setupMonitorCard() {
+        val card = binding.screenMonitor
+
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, endingLabels)
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        card.spinnerEnding.adapter = adapter
+
+        card.btnSend.setOnClickListener { sendFromEditor() }
+        card.editSend.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_SEND) {
+                sendFromEditor()
+                true
+            } else {
+                false
+            }
+        }
+        card.btnClear.setOnClickListener { model.clearMonitor() }
+        card.btnRtsReset.setOnClickListener { model.pulseReset() }
+        card.switchRts.setOnCheckedChangeListener { _, checked -> model.setRtsHold(checked) }
+    }
+
+    private fun sendFromEditor() {
+        val card = binding.screenMonitor
+        val text = card.editSend.text.toString()
+        if (text.isEmpty()) return
+        val ending = endingValues.getOrNull(card.spinnerEnding.selectedItemPosition) ?: "\n"
+        model.sendMonitorText(text, ending)
+        card.editSend.setText("")
+    }
+
+    // ------------------------------------------------------------------ наблюдение за моделью
+
+    private fun observeModel() {
+        val flash = binding.screenFlash
+        val mon = binding.screenMonitor
+
+        model.board.observe(this) { b -> renderLeds(b) }
+
+        model.devices.observe(this) { items ->
+            val labels = if (items.isEmpty()) {
+                listOf(getString(R.string.no_devices))
+            } else {
+                items.map { it.label }
+            }
+            val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels)
+            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+            flash.spinnerDevices.adapter = adapter
+            val sel = items.indexOfFirst { it.driver.device.deviceId == selectedDeviceId }
+            flash.spinnerDevices.setSelection(if (sel >= 0) sel else 0)
+        }
+
+        model.serialState.observe(this) { state ->
+            when (state) {
+                is SerialConnection.State.Connected -> {
+                    flash.textConnStatus.text = "Подключено: ${state.device} @ ${state.baud}"
+                    flash.btnConnect.text = getString(R.string.btn_disconnect)
+                    mon.textConnInfo.text = "${state.device} @ ${state.baud}"
+                }
+                is SerialConnection.State.Connecting -> {
+                    flash.textConnStatus.text = getString(R.string.status_connecting)
+                    flash.btnConnect.text = getString(R.string.btn_disconnect)
+                    mon.textConnInfo.text = getString(R.string.status_connecting)
+                }
+                else -> {
+                    flash.textConnStatus.text = getString(R.string.status_disconnected)
+                    flash.btnConnect.text = getString(R.string.btn_connect)
+                    mon.textConnInfo.text = getString(R.string.status_disconnected)
+                    if (mon.switchRts.isChecked) mon.switchRts.isChecked = false
+                }
+            }
+            updateButtons()
+        }
+
+        model.selectedFile.observe(this) { f ->
+            if (f == null) {
+                flash.textFileName.text = getString(R.string.file_not_selected)
+                flash.textFileInfo.isVisible = false
+            } else {
+                flash.textFileName.text = f.name
+                flash.textFileInfo.isVisible = true
+                flash.textFileInfo.text =
+                    "Размер: ${model.formatSize(f.size)}" +
+                        (if (f.size < 16 * 1024) " — подозрительно мало для образа прошивки" else "")
+            }
+            updateButtons()
+        }
+
+        model.flashRunning.observe(this) { running ->
+            if (!running && mon.switchRts.isChecked) {
+                mon.switchRts.isChecked = false
+            }
+            updateButtons()
+        }
+
+        model.flashProgress.observe(this) { p ->
+            when {
+                p == null -> {
+                    flash.textStep.text = getString(R.string.step_idle)
+                    flash.progressFlash.isVisible = false
+                    flash.textDetail.text = ""
+                }
+                p.phase == FlashEngine.Phase.TRANSFER && p.bytesTotal > 0 -> {
+                    flash.progressFlash.isVisible = true
+                    flash.progressFlash.isIndeterminate = false
+                    flash.progressFlash.max = 100
+                    val pct = (p.bytesDone * 100 / p.bytesTotal).toInt()
+                    flash.progressFlash.setProgressCompat(pct, true)
+                    flash.textStep.text = "Передача прошивки… $pct%"
+                    flash.textDetail.text = transferDetail(p)
+                }
+                p.phase == FlashEngine.Phase.DONE || p.phase == FlashEngine.Phase.FAILED -> {
+                    flash.progressFlash.isVisible = false
+                    flash.textStep.text = p.message
+                    flash.textDetail.text = ""
+                }
+                else -> {
+                    flash.progressFlash.isVisible = true
+                    flash.progressFlash.isIndeterminate = true
+                    flash.textStep.text = p.message
+                    flash.textDetail.text = ""
+                }
+            }
+        }
+
+        model.flashLog.observe(this) { text ->
+            flash.textFlashLog.text = text
+            flash.scrollFlashLog.post {
+                flash.scrollFlashLog.fullScroll(View.FOCUS_DOWN)
+            }
+        }
+
+        model.monitorText.observe(this) { text ->
+            val sv = mon.scrollMonitor
+            val atBottom = !sv.canScrollVertically(1)
+            mon.textMonitor.text = text
+            if (atBottom) {
+                sv.post { sv.fullScroll(View.FOCUS_DOWN) }
+            }
+        }
+
+        model.userMessage.observe(this) { msg ->
+            if (msg.isNotEmpty()) {
+                android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show()
+                model.userMessage.value = ""
+            }
+        }
+    }
+
+    private fun transferDetail(p: FlashEngine.FlashProgress): String {
+        val sb = StringBuilder()
+        sb.append(model.formatSize(p.bytesDone))
+            .append(" из ")
+            .append(model.formatSize(p.bytesTotal))
+        if (p.speedBps > 0) {
+            sb.append(" · ").append(model.formatSize(p.speedBps)).append("/с")
+            val remain = (p.bytesTotal - p.bytesDone) / p.speedBps
+            sb.append(" · осталось ~")
+                .append(if (remain >= 60) "${remain / 60} мин ${remain % 60} с" else "$remain с")
+        }
+        return sb.toString()
+    }
+
+    private fun updateButtons() {
+        val connected = model.serial.port != null
+        val running = model.flashRunning.value == true
+        val flash = binding.screenFlash
+        val mon = binding.screenMonitor
+
+        flash.btnFlash.isEnabled = connected && !running && model.selectedFile.value != null
+        flash.btnTest.isEnabled = connected && !running
+        flash.btnConnect.isEnabled = !running
+        flash.btnPickFile.isEnabled = !running
+        flash.spinnerBoard.isEnabled = !running
+        mon.btnSend.isEnabled = connected && !running
+        mon.btnRtsReset.isEnabled = connected && !running
+        mon.switchRts.isEnabled = connected && !running
+    }
+
+    // ------------------------------------------------------------------ вспомогательное
+
+    /** Перестроить таблицу светодиодов под выбранную плату. */
+    private fun renderLeds(b: BoardProfile) {
+        val table = binding.screenFlash.tableLeds
+        while (table.childCount > 1) table.removeViewAt(table.childCount - 1)
+        val pad = (resources.displayMetrics.density * 2).toInt()
+        for (led in b.leds) {
+            val row = TableRow(this)
+            for (text in listOf(led.label, led.pin, led.func)) {
+                val tv = TextView(this)
+                tv.layoutParams = TableRow.LayoutParams(
+                    TableRow.LayoutParams.WRAP_CONTENT,
+                    TableRow.LayoutParams.WRAP_CONTENT
+                )
+                tv.setPadding(pad, pad, pad, pad)
+                tv.text = text
+                row.addView(tv)
+            }
+            table.addView(row)
+        }
+        binding.screenFlash.textLedNote.text = b.ledNote
+    }
+
+    private fun setupIntSpinner(
+        spinner: Spinner,
+        values: IntArray,
+        initial: Int,
+        onSelected: (Int) -> Unit
+    ) {
+        val labels = values.map { it.toString() }
+        val adapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, labels)
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        spinner.adapter = adapter
+        val idx = values.indexOf(initial)
+        spinner.setSelection(if (idx >= 0) idx else 0)
+        spinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?, view: View?, position: Int, id: Long
+            ) {
+                onSelected(values[position])
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+    }
+}
