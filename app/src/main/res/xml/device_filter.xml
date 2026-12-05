@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  USB-устройства, при подключении которых Android предложит открыть W80x Flasher.
+  VID 0x1A86 (WCH / QinHeng): CH340/CH340N (0x7523) — HLK-W801-KIT v1.1
+  и HLK-W806-KIT, CH9102 (0x55D3), CH341 (0x5523).
+  Коды должны быть десятичными: 0x1A86 = 6790, 0x7523 = 29987, 0x55D3 = 21971, 0x5523 = 21795.
+-->
+<resources>
+    <usb-device vendor-id="6790" product-id="29987" />
+    <usb-device vendor-id="6790" product-id="21971" />
+    <usb-device vendor-id="6790" product-id="21795" />
+</resources>

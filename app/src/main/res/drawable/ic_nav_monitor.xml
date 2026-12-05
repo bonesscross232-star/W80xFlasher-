@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Экран терминала -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M4,3 h16 a2,2 0 0 1 2,2 v14 a2,2 0 0 1 -2,2 H4 a2,2 0 0 1 -2,-2 V5 a2,2 0 0 1 2,-2 z M4,5 v14 h16 V5 z" />
+    <!-- Приглашение "> _" -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M6.5,8 L10,11.5 L6.5,15 L8,16.5 L13,11.5 L8,6.5 z" />
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M14.5,15 h4 v1.7 h-4 z" />
+</vector>

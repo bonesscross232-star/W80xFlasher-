@@ -1,0 +1,45 @@
+<resources>
+    <string name="app_name">W80x Flasher</string>
+
+    <!-- Подключение -->
+    <string name="connection_title">Подключение</string>
+    <string name="no_devices">Устройства не найдены</string>
+    <string name="btn_refresh">Обновить</string>
+    <string name="btn_connect">Подключить</string>
+    <string name="btn_disconnect">Отключить</string>
+    <string name="port_baud_label">Скорость порта</string>
+    <string name="status_disconnected">Не подключено</string>
+    <string name="status_connecting">Подключение…</string>
+
+    <!-- Прошивка -->
+    <string name="firmware_title">Прошивка</string>
+    <string name="board_label">Плата</string>
+    <string name="btn_pick_file">Выбрать файл…</string>
+    <string name="file_not_selected">Файл не выбран</string>
+    <string name="erase_switch">Стереть флеш перед прошивкой</string>
+    <string name="flash_baud_label">Скорость передачи (XMODEM)</string>
+    <string name="invert_rts_switch">Инвертировать RTS (если сброс не срабатывает)</string>
+    <string name="btn_test">Тест связи</string>
+    <string name="btn_flash">Прошить</string>
+
+    <!-- Прогресс -->
+    <string name="progress_title">Прошивание</string>
+    <string name="step_idle">Готов к работе</string>
+
+    <!-- LED -->
+    <string name="led_title">Светодиоды платы (демо)</string>
+    <string name="led_col_led">LED</string>
+    <string name="led_col_pin">Пин</string>
+    <string name="led_col_func">Функция</string>
+
+    <!-- Монитор -->
+    <string name="monitor_hint">Отправить в порт</string>
+    <string name="btn_send">Отправить</string>
+    <string name="btn_clear">Очистить</string>
+    <string name="btn_rts_reset">RTS-сброс</string>
+    <string name="rts_switch">RTS (сброс)</string>
+
+    <!-- Навигация -->
+    <string name="nav_flash">Прошивка</string>
+    <string name="nav_monitor">Монитор</string>
+</resources>

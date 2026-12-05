@@ -1,0 +1,12 @@
+<resources>
+    <style name="Theme.W80xFlasher" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/w80x_primary</item>
+        <item name="colorOnPrimary">@color/w80x_on_primary</item>
+        <item name="colorPrimaryContainer">@color/w80x_primary_container</item>
+        <item name="colorOnPrimaryContainer">@color/w80x_on_primary_container</item>
+    </style>
+
+    <style name="CardTitle" parent="TextAppearance.Material3.TitleMedium">
+        <item name="android:textStyle">bold</item>
+    </style>
+</resources>
