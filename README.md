@@ -64,6 +64,13 @@ WM IoT SDK (wm_iot_sdk)** компании WinnerMicro, включая кадр�
 
 Сборка из консоли: `./gradlew assembleDebug` (после генерации wrapper).
 
+Сборка через GitHub Actions (без Android Studio): в репозитории есть workflow
+`.github/workflows/build-apk.yml` — на каждый push в `main` (или запуск вручную:
+вкладка **Actions → Build APK → Run workflow**) собираются debug- и release-APK.
+Готовые файлы скачиваются в **Artifacts** запуска (группа `W80xFlasher-APK`):
+debug-APK подписан debug-ключом и сразу ставится на устройство, release-APK
+не подписан (подпишите своим ключом).
+
 ## 4. Как пользоваться
 
 ### Прошивка
