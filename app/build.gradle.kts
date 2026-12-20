@@ -5,7 +5,7 @@ plugins {
 
 android {
     namespace = "dev.w801.flasher"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "dev.w801.flasher"
