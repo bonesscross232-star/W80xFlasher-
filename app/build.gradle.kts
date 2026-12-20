@@ -1,3 +1,4 @@
+import java.io.FileOutputStream
 import java.util.Base64
 import java.util.zip.GZIPInputStream
 
@@ -37,7 +38,7 @@ val generateDemoFirmwareAssets by tasks.registering {
             "W80xDemo-W806.fls" to (1 * 1024 * 1024)
         ).forEach { (fileName, targetSize) ->
             val output = outputDir.resolve(fileName)
-            java.io.FileOutputStream(output).use { stream ->
+            FileOutputStream(output).use { stream ->
                 stream.write(core)
                 val padding = ByteArray(64 * 1024) { 0xFF.toByte() }
                 var remaining = targetSize - core.size
