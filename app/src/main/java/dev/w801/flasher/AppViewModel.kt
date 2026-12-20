@@ -186,7 +186,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
                 count
             }
             if (actualSize != b.flashBytes) {
-                throw IOException("Размер образа $actualSize байт, ожидалось \${b.flashBytes}")
+                throw IOException("Размер образа $actualSize байт, ожидалось ${b.flashBytes}")
             }
             selectedFile.value = SelectedFile(
                 uri = null,
@@ -195,9 +195,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
                 assetName = assetName,
                 targetBoardId = b.id
             )
-            userMessage.value = "Загружен встроенный демо-образ для \${b.displayName}"
+            userMessage.value = "Загружен встроенный демо-образ для ${b.displayName}"
         } catch (e: Exception) {
-            userMessage.value = "Не удалось загрузить демо-прошивку: \${e.message}"
+            userMessage.value = "Не удалось загрузить демо-прошивку: ${e.message}"
         }
     }
 
