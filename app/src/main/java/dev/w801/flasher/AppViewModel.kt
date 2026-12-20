@@ -31,7 +31,7 @@ import java.util.Locale
  */
 class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.Listener {
 
-    data class SelectedFile(val uri: Uri, val name: String, val size: Long)
+    data class SelectedFile(val uri: Uri?, val name: String, val size: Long, val assetName: String? = null, val targetBoardId: String? = null)
     data class DeviceItem(val driver: UsbSerialDriver, val label: String)
 
     companion object {
@@ -121,10 +121,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         board.value = b
         // выбранный файл может не влезать во флеш новой платы
         val f = selectedFile.value
-        if (f != null && f.size > b.flashBytes) {
+        if (f != null && (f.size > b.flashBytes || (f.targetBoardId != null && f.targetBoardId != b.id))) {
             selectedFile.value = null
-            userMessage.value =
+            userMessage.value = if (f.targetBoardId != null) {
+                "Встроенный образ ${f.name} сброшен: выбрана другая плата (${b.displayName})"
+            } else {
                 "Файл «${f.name}» (${formatSize(f.size)}) не помещается во флеш платы ${b.displayName} — выберите другой файл"
+            }
         }
     }
 
@@ -149,6 +152,54 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     fun disconnect() = serial.disconnect()
 
     // ------------------------------------------------------------ файл прошивки
+
+    /** Загружает встроенный образ, подготовленный Gradle отдельно под выбранную плату. */
+    fun loadDemoFirmware() {
+        if (flashJob?.isActive == true) return
+        val b = board.value ?: Boards.W801
+        val assetName = when (b.id) {
+            Boards.W806.id -> "demo/W80xDemo-W806.fls"
+            else -> "demo/W80xDemo-W801.fls"
+        }
+        try {
+            val actualSize = getApplication<Application>().assets.open(assetName).use { input ->
+                val header = ByteArray(4)
+                var headerRead = 0
+                while (headerRead < header.size) {
+                    val n = input.read(header, headerRead, header.size - headerRead)
+                    if (n < 0) break
+                    headerRead += n
+                }
+                if (headerRead != 4 ||
+                    header[0] != 0x9F.toByte() || header[1] != 0xFF.toByte() ||
+                    header[2] != 0xFF.toByte() || header[3] != 0xA0.toByte()
+                ) {
+                    throw IOException("Неверная сигнатура FLS")
+                }
+                var count = headerRead.toLong()
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    count += n
+                }
+                count
+            }
+            if (actualSize != b.flashBytes) {
+                throw IOException("Размер образа $actualSize байт, ожидалось \${b.flashBytes}")
+            }
+            selectedFile.value = SelectedFile(
+                uri = null,
+                name = assetName.substringAfterLast('/'),
+                size = actualSize,
+                assetName = assetName,
+                targetBoardId = b.id
+            )
+            userMessage.value = "Загружен встроенный демо-образ для \${b.displayName}"
+        } catch (e: Exception) {
+            userMessage.value = "Не удалось загрузить демо-прошивку: \${e.message}"
+        }
+    }
 
     fun pickFile(uri: Uri) {
         val resolver = getApplication<Application>().contentResolver
@@ -195,6 +246,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         }
         if (flashJob?.isActive == true) return
         val b = board.value ?: Boards.W801
+        if (f.targetBoardId != null && f.targetBoardId != b.id) {
+            userMessage.value = "Образ предназначен для другой платы. Загрузите демо-прошивку заново."
+            return
+        }
         startEngine { engine ->
             logFlash("=== Плата: ${b.displayName} — ${b.chipLine} ===")
             logFlash("=== Прошивание: ${f.name} (${formatSize(f.size)}) ===")
@@ -216,8 +271,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     }
 
     private fun openStream(f: SelectedFile): () -> InputStream = {
-        getApplication<Application>().contentResolver.openInputStream(f.uri)
-            ?: throw IOException("Не удалось открыть выбранный файл")
+        if (f.assetName != null) {
+            getApplication<Application>().assets.open(f.assetName)
+        } else {
+            val uri = f.uri ?: throw IOException("Не указан источник файла")
+            getApplication<Application>().contentResolver.openInputStream(uri)
+                ?: throw IOException("Не удалось открыть выбранный файл")
+        }
     }
 
     private fun startEngine(action: suspend (FlashEngine) -> Unit) {
