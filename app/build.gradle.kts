@@ -1,54 +1,44 @@
-import java.io.FileOutputStream
-import java.util.Base64
-import java.util.zip.GZIPInputStream
-
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
 
 val demoFirmwareAssets = layout.buildDirectory.dir("generated/demoFirmwareAssets")
+val demoFirmwareFiles = listOf(
+    rootProject.file("firmware/prebuilt/W80xDemo-W801.fls") to (2 * 1024 * 1024),
+    rootProject.file("firmware/prebuilt/W80xDemo-W806.fls") to (1 * 1024 * 1024)
+)
+
 val generateDemoFirmwareAssets by tasks.registering {
-    val sourceParts = listOf(
-        rootProject.file("firmware/prebuilt/W80xDemo-core.fls.gz.b64.part00"),
-        rootProject.file("firmware/prebuilt/W80xDemo-core.fls.gz.b64.part01")
-    )
-    inputs.files(sourceParts)
+    inputs.files(demoFirmwareFiles.map { it.first })
     outputs.dir(demoFirmwareAssets)
 
     doLast {
-        if (!sourceParts.all { it.isFile }) {
-            throw GradleException("Не найдены части встроенной демо-прошивки в firmware/prebuilt")
+        if (!demoFirmwareFiles.all { (file, _) -> file.isFile }) {
+            throw GradleException(
+                "Не найдены собранные демо-прошивки. Сначала выполните firmware/tools/install_w80x_core.sh и firmware/tools/build_demo.sh"
+            )
         }
-        val encoded = sourceParts.sortedBy { it.name }
-            .joinToString(separator = "") { it.readText(Charsets.UTF_8) }
-        val compressed = Base64.getMimeDecoder().decode(encoded)
-        val core = GZIPInputStream(compressed.inputStream()).use { it.readBytes() }
 
         val expectedMagic = byteArrayOf(0x9F.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xA0.toByte())
-        check(core.size >= 31648) { "Слишком короткий FLS-образ: ${core.size} байт" }
-        check(core.copyOfRange(0, 4).contentEquals(expectedMagic)) { "Неверная сигнатура secboot в FLS" }
-        check(core.copyOfRange(31644, 31648).contentEquals(expectedMagic)) { "Неверная сигнатура приложения в FLS" }
-        check(core.size <= 1024 * 1024) { "Базовый FLS-образ больше Flash W806: ${core.size} байт" }
-
         val outputDir = demoFirmwareAssets.get().dir("demo").asFile
         outputDir.mkdirs()
-        listOf(
-            "W80xDemo-W801.fls" to (2 * 1024 * 1024),
-            "W80xDemo-W806.fls" to (1 * 1024 * 1024)
-        ).forEach { (fileName, targetSize) ->
-            val output = outputDir.resolve(fileName)
-            FileOutputStream(output).use { stream ->
-                stream.write(core)
-                val padding = ByteArray(64 * 1024) { 0xFF.toByte() }
-                var remaining = targetSize - core.size
-                while (remaining > 0) {
-                    val count = minOf(remaining, padding.size)
-                    stream.write(padding, 0, count)
-                    remaining -= count
-                }
+
+        demoFirmwareFiles.forEach { (source, expectedSize) ->
+            val image = source.readBytes()
+            check(image.size == expectedSize) {
+                "${source.name}: ожидалось $expectedSize байт, получено ${image.size}"
             }
-            logger.lifecycle("Подготовлен $fileName: $targetSize байт (данные: ${core.size} байт)")
+            check(image.copyOfRange(0, 4).contentEquals(expectedMagic)) {
+                "${source.name}: неверная сигнатура secboot в начале FLS"
+            }
+            check(image.copyOfRange(31644, 31648).contentEquals(expectedMagic)) {
+                "${source.name}: неверная сигнатура приложения в FLS"
+            }
+
+            val output = outputDir.resolve(source.name)
+            source.copyTo(output, overwrite = true)
+            logger.lifecycle("Проверен и подготовлен ${source.name}: ${image.size} байт")
         }
     }
 }
