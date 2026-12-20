@@ -39,21 +39,19 @@ print(f"core fls = {len(data)} байт; secboot@0 = {hex(sec_magic)}, app@0x{se
 assert sec_magic == 0xA0FFFF9F and app_magic == 0xA0FFFF9F, "magics образов не совпали"
 PY
 
-echo "==> Дополнение 0xFF до 2 МБ (W801) / 1 МБ (W806) + gzip/base64"
+echo "==> Подготовка компактных FLS без заполнения неиспользуемой Flash + gzip/base64"
 mkdir -p "$OUT_DIR"
 python3 - "$CORE_FLS" "$OUT_DIR" <<'PY'
 import sys, os
 with open(sys.argv[1], "rb") as f:
     core = f.read()
 outdir = sys.argv[2]
-for name, total in (("W80xDemo-W801.fls", 2 * 1024 * 1024), ("W80xDemo-W806.fls", 1024 * 1024)):
-    assert len(core) <= total, f"{name}: core {len(core)} больше {total}"
+for name, limit in (("W80xDemo-W801.fls", 2 * 1024 * 1024), ("W80xDemo-W806.fls", 1024 * 1024)):
+    assert len(core) <= limit, f"{name}: core {len(core)} больше лимита {limit}"
     with open(os.path.join(outdir, name), "wb") as f:
         f.write(core)
-        f.write(b"\xFF" * (total - len(core)))
-    print(f"{name}: {total} байт (занято {len(core)})")
+    print(f"{name}: {len(core)} байт (лимит {limit})")
 PY
-
 for b in W80xDemo-W801 W80xDemo-W806; do
   gzip -9 -c "$OUT_DIR/$b.fls" > "$OUT_DIR/$b.fls.gz"
   base64 -w 76 "$OUT_DIR/$b.fls.gz" > "$OUT_DIR/$b.fls.gz.b64"
