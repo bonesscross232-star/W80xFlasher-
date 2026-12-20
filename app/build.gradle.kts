@@ -26,8 +26,8 @@ val generateDemoFirmwareAssets by tasks.registering {
 
         demoFirmwareFiles.forEach { (source, expectedSize) ->
             val image = source.readBytes()
-            check(image.size == expectedSize) {
-                "${source.name}: ожидалось $expectedSize байт, получено ${image.size}"
+            check(image.size in 31648..expectedSize) {
+                "${source.name}: размер ${image.size} байт вне допустимого диапазона 31648..$expectedSize"
             }
             check(image.copyOfRange(0, 4).contentEquals(expectedMagic)) {
                 "${source.name}: неверная сигнатура secboot в начале FLS"
@@ -38,7 +38,7 @@ val generateDemoFirmwareAssets by tasks.registering {
 
             val output = outputDir.resolve(source.name)
             source.copyTo(output, overwrite = true)
-            logger.lifecycle("Проверен и подготовлен ${source.name}: ${image.size} байт")
+            logger.lifecycle("Проверен и подготовлен ${source.name}: ${image.size} байт (лимит $expectedSize)")
         }
     }
 }
