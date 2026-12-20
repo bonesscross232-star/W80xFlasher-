@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Сборка демо-прошивки W80xDemo из исходников:
 #   скетч -> arduino-cli (csky) -> .fls (secboot + приложение, хук платформы)
-#   -> дополнение 0xFF до размера флеша платы
-#      W801 (HLK-W801-KIT, 2 МБ) и W806 (HLK-W806-KIT, 1 МБ)
+#   -> компактный .fls без заполнения всей Flash (проверка лимитов 2 МБ / 1 МБ)
 #   -> gzip + base64 для хранения в репозитории (firmware/prebuilt/*.fls.gz.b64)
 #
 # Требуется установленное окружение: firmware/tools/install_w80x_core.sh
