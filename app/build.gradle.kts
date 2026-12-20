@@ -22,10 +22,10 @@ val generateDemoFirmwareAssets by tasks.registering {
         val core = java.util.zip.GZIPInputStream(compressed.inputStream()).use { it.readBytes() }
 
         val expectedMagic = byteArrayOf(0x9F.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xA0.toByte())
-        check(core.size >= 31648) { "Слишком короткий FLS-образ: \${core.size} байт" }
+        check(core.size >= 31648) { "Слишком короткий FLS-образ: ${core.size} байт" }
         check(core.copyOfRange(0, 4).contentEquals(expectedMagic)) { "Неверная сигнатура secboot в FLS" }
         check(core.copyOfRange(31644, 31648).contentEquals(expectedMagic)) { "Неверная сигнатура приложения в FLS" }
-        check(core.size <= 1024 * 1024) { "Базовый FLS-образ больше Flash W806: \${core.size} байт" }
+        check(core.size <= 1024 * 1024) { "Базовый FLS-образ больше Flash W806: ${core.size} байт" }
 
         val outputDir = demoFirmwareAssets.get().dir("demo").asFile
         outputDir.mkdirs()
@@ -44,7 +44,7 @@ val generateDemoFirmwareAssets by tasks.registering {
                     remaining -= count
                 }
             }
-            logger.lifecycle("Подготовлен $fileName: $targetSize байт (данные: \${core.size} байт)")
+            logger.lifecycle("Подготовлен $fileName: $targetSize байт (данные: ${core.size} байт)")
         }
     }
 }
