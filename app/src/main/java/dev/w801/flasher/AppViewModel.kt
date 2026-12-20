@@ -185,8 +185,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
                 }
                 count
             }
-            if (actualSize != b.flashBytes) {
-                throw IOException("Размер образа $actualSize байт, ожидалось ${b.flashBytes}")
+            if (actualSize !in 31648L..b.flashBytes) {
+                throw IOException(
+                    "Недопустимый размер образа: $actualSize байт. Для ${b.displayName} допустимо 31648..${b.flashBytes} байт"
+                )
             }
             selectedFile.value = SelectedFile(
                 uri = null,
