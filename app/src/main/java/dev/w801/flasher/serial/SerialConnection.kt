@@ -15,6 +15,8 @@ import com.hoho.android.usbserial.driver.UsbSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import java.io.IOException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
 
 /**
@@ -90,7 +92,8 @@ class SerialConnection(private val context: Context) {
     private var readerPaused = false
 
     private var readerThread: Thread? = null
-    private val readerLock = Any()
+    private val readerLock = ReentrantLock()
+    private val readerCondition = readerLock.newCondition()
 
     // ------------------------------------------------------------------ поиск устройств
 
@@ -227,7 +230,13 @@ class SerialConnection(private val context: Context) {
     private fun stopReader() {
         running = false
         readerPaused = false
-        synchronized(readerLock) { readerLock.notifyAll() }
+        readerLock.lock()
+        try {
+            readerPaused = false
+            readerCondition.signalAll()
+        } finally {
+            readerLock.unlock()
+        }
         readerThread?.let {
             try {
                 it.join(500)
@@ -240,14 +249,18 @@ class SerialConnection(private val context: Context) {
     private fun readLoop() {
         val buf = ByteArray(4096)
         while (running) {
-            synchronized(readerLock) {
+            readerLock.lock()
+            try {
                 while (readerPaused && running) {
                     try {
-                        readerLock.wait(200)
+                        readerCondition.await(200, TimeUnit.MILLISECONDS)
                     } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
                         return
                     }
                 }
+            } finally {
+                readerLock.unlock()
             }
             if (!running) break
             val p = port ?: break
@@ -282,7 +295,12 @@ class SerialConnection(private val context: Context) {
 
     /** Приостановить фоновое чтение (на время прошивки порт читает движок). */
     fun pauseReader() {
-        synchronized(readerLock) { readerPaused = true }
+        readerLock.lock()
+        try {
+            readerPaused = true
+        } finally {
+            readerLock.unlock()
+        }
         // текущий read() вернётся максимум через 20 мс — даём ему закончиться
         try {
             Thread.sleep(60)
@@ -292,9 +310,12 @@ class SerialConnection(private val context: Context) {
     }
 
     fun resumeReader() {
-        synchronized(readerLock) {
+        readerLock.lock()
+        try {
             readerPaused = false
-            readerLock.notifyAll()
+            readerCondition.signalAll()
+        } finally {
+            readerLock.unlock()
         }
     }
 
