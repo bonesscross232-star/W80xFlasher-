@@ -1,14 +1,12 @@
 # CI: сборка APK (debug + release) через GitHub Actions.
 #
 # Особенности:
-#  - Gradle 8.4 ставится экшеном gradle/actions/setup-gradle (в репозитории нет
-#    gradle-wrapper.jar, поэтому ./gradlew не используется); версия соответствует
-#    AGP 8.2.2 (минимум Gradle 8.2).
-#  - Зависимость com.github.mik3y:usb-serial-for-android тянется с JitPack —
-#    на раннере есть доступ в сеть, ничего дополнительно настраивать не нужно.
-#  - Итоговые APK доступны в Artifacts запуска. Debug-APK подписан debug-ключом
-#    и сразу ставится на устройство; release-APK НЕ подписан (подпишите своим
-#    ключом или соберите подписанный вариант через secrets).
+#  - Gradle 8.7 устанавливается экшеном gradle/actions/setup-gradle;
+#    в репозитории нет gradle-wrapper.jar, поэтому ./gradlew не используется.
+#  - AGP 8.6.1 требует Gradle 8.7 и JDK 17.
+#  - Зависимость com.github.mik3y:usb-serial-for-android тянется с JitPack.
+#  - Debug-APK подписан debug-ключом и сразу ставится на устройство;
+#    release-APK пока не подписан и требует отдельной настройки подписи.
 name: Build APK
 
 on:
@@ -35,10 +33,10 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Установить Gradle 8.4
+      - name: Установить Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.4'
+          gradle-version: '8.7'
 
       - name: Сборка APK
         run: gradle assembleDebug assembleRelease --stacktrace
