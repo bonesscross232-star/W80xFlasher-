@@ -1,3 +1,6 @@
+import java.util.Base64
+import java.util.zip.GZIPInputStream
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -18,8 +21,8 @@ val generateDemoFirmwareAssets by tasks.registering {
         }
         val encoded = sourceParts.sortedBy { it.name }
             .joinToString(separator = "") { it.readText(Charsets.UTF_8) }
-        val compressed = java.util.Base64.getMimeDecoder().decode(encoded)
-        val core = java.util.zip.GZIPInputStream(compressed.inputStream()).use { it.readBytes() }
+        val compressed = Base64.getMimeDecoder().decode(encoded)
+        val core = GZIPInputStream(compressed.inputStream()).use { it.readBytes() }
 
         val expectedMagic = byteArrayOf(0x9F.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xA0.toByte())
         check(core.size >= 31648) { "Слишком короткий FLS-образ: ${core.size} байт" }
