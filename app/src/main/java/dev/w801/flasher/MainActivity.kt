@@ -189,6 +189,7 @@ class MainActivity : AppCompatActivity() {
 
         card.btnTest.setOnClickListener { model.testConnection() }
         card.btnFlash.setOnClickListener { model.flash() }
+        card.btnLoadDemoFirmware.setOnClickListener { model.loadDemoFirmware() }
     }
 
     // ------------------------------------------------------------------ карточка монитора
@@ -368,6 +369,7 @@ class MainActivity : AppCompatActivity() {
         flash.btnTest.isEnabled = connected && !running
         flash.btnConnect.isEnabled = !running
         flash.btnPickFile.isEnabled = !running
+        flash.btnLoadDemoFirmware.isEnabled = !running
         flash.spinnerBoard.isEnabled = !running
         mon.btnSend.isEnabled = connected && !running
         mon.btnRtsReset.isEnabled = connected && !running
