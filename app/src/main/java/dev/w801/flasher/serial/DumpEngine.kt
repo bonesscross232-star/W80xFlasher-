@@ -178,6 +178,9 @@ class DumpEngine(
                     }
 
                     TYPE_END -> {
+                        if (frame.seq != expectedSeq) {
+                            throw DumpException("Неверный seq END-кадра: ${frame.seq}, ожидался $expectedSeq")
+                        }
                         if (frame.payload.size != END_PAYLOAD) {
                             throw DumpException("Неверная длина END-кадра")
                         }
@@ -277,18 +280,21 @@ class DumpEngine(
             }
             if (frame != null) {
                 if (frame.type == TYPE_BEGIN && frame.payload.size == BEGIN_PAYLOAD) {
+                    if (frame.seq != 0L || frame.addr != 0L) {
+                        throw DumpException("Некорректный заголовок BEGIN-кадра")
+                    }
                     val total = le32(frame.payload, 0)
                     val block = le16(frame.payload, 4)
                     if (total <= 0 || total > 16L * 1024 * 1024) {
                         throw DumpException("Недопустимый размер дампа: $total байт")
                     }
-                    if (block <= 0 || block > MAX_PAYLOAD) {
+                    if (block <= 0 || block > MAX_PAYLOAD || block.toLong() > total) {
                         throw DumpException("Недопустимый размер блока: $block")
                     }
                     return Pair(total, block)
                 }
-                // не BEGIN (повреждённый кадр уже вернулся бы null) — протокольная ошибка
-                sendCtrl(CTRL_NAK)
+                // После команды dump первым кадром обязан быть BEGIN.
+                throw DumpException("Вместо BEGIN получен кадр типа 0x%02X".format(frame.type))
             }
             if (SystemClock.elapsedRealtime() > deadline) {
                 throw DumpException("Прошивка не начала передачу (таймаут ожидания BEGIN)")
