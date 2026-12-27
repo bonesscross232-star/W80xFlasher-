@@ -34,6 +34,7 @@ import java.util.zip.CRC32
 class DumpEngine(
     private val conn: SerialConnection,
     private val log: (String) -> Unit,
+    private val expectedFlashBytes: Long? = null,
     private val onProgress: (DumpProgress) -> Unit
 ) {
 
@@ -292,6 +293,12 @@ class DumpEngine(
                 val block = le16(frame.payload, 4)
                 if (total <= 0 || total > 16L * 1024 * 1024) {
                     throw DumpException("Недопустимый размер дампа: $total байт")
+                }
+                if (expectedFlashBytes != null && total != expectedFlashBytes) {
+                    throw DumpException(
+                        "Объём Flash не совпадает с выбранной платой: получено $total, " +
+                            "ожидалось $expectedFlashBytes байт"
+                    )
                 }
                 if (block <= 0 || block > MAX_PAYLOAD || block.toLong() > total) {
                     throw DumpException("Недопустимый размер блока: $block")
