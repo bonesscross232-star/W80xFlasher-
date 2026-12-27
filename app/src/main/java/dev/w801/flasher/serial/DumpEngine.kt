@@ -304,19 +304,17 @@ class DumpEngine(
     private suspend fun readFrameOrNull(rd: PortReader, beginDeadline: Long = 0L): Frame? {
         // 1) ищем магию «WDMP», шум пропускаем
         var matched = 0
+        val scanDeadline = if (beginDeadline > 0) beginDeadline
+            else SystemClock.elapsedRealtime() + BYTE_TIMEOUT_MS
         while (matched < MAGIC.size) {
             currentCoroutineContext().ensureActive()
-            val waitingBegin = beginDeadline > 0
-            val b = rd.readByte(if (waitingBegin) WAIT_BEGIN_POLL_MS else 500)
-            if (b < 0) {
-                if (waitingBegin) {
-                    if (beginDeadline > 0 && SystemClock.elapsedRealtime() > beginDeadline) {
-                        throw DumpException("таймаут ожидания BEGIN")
-                    }
-                    continue
-                }
+            val remaining = scanDeadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) {
+                if (beginDeadline > 0) throw DumpException("таймаут ожидания BEGIN")
                 throw DumpException("Таймаут приёма данных (нет байтов ${BYTE_TIMEOUT_MS / 1000} с)")
             }
+            val b = rd.readByte(minOf(500L, remaining).toInt())
+            if (b < 0) continue
             matched = if (b == (MAGIC[matched].toInt() and 0xFF)) matched + 1
             else if (b == (MAGIC[0].toInt() and 0xFF)) 1 else 0
         }
