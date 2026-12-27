@@ -270,11 +270,16 @@ class SerialConnection(private val context: Context) {
                 // Повторно проверяем pause уже под I/O-блокировкой: иначе
                 // поток мог пройти проверку выше и начать read() после того,
                 // как DumpEngine/FlashEngine получили порт.
-                val n = synchronized(readerIoLock) {
-                    if (!running || readerPaused) 0 else p.read(buf, 20)
-                }
-                if (n > 0) {
-                    listener?.onSerialData(buf.copyOf(n))
+                synchronized(readerIoLock) {
+                    if (running && !readerPaused) {
+                        val n = p.read(buf, 20)
+                        if (n > 0) {
+                            // Callback тоже входит в критическую секцию:
+                            // pauseReader() не вернётся, пока последний пакет
+                            // монитора не будет передан владельцу UI.
+                            listener?.onSerialData(buf.copyOf(n))
+                        }
+                    }
                 }
             } catch (e: IOException) {
                 if (running) {
