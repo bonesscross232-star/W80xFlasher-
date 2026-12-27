@@ -258,6 +258,15 @@ static int wdmp_do_dump(wm_device_t *flash, const wm_drv_flash_info_t *info)
 
 #define CMD_LINE_MAX 16
 
+static int command_is_dump(const char *line)
+{
+    return tolower((unsigned char)line[0]) == 'd' &&
+           tolower((unsigned char)line[1]) == 'u' &&
+           tolower((unsigned char)line[2]) == 'm' &&
+           tolower((unsigned char)line[3]) == 'p' &&
+           line[4] == '\0';
+}
+
 /*
  * Read lines from UART0. "dump" starts the WDMP dump; unknown commands
  * are answered with a short hint. Runs forever.
@@ -266,6 +275,7 @@ static void command_loop(wm_device_t *flash, const wm_drv_flash_info_t *info)
 {
     char line[CMD_LINE_MAX];
     uint32_t pos = 0U;
+    int line_overflow = 0;
 
     wm_log_info("Ready. Send 'dump' to stream the full flash dump (WDMP v1)");
 
@@ -278,10 +288,10 @@ static void command_loop(wm_device_t *flash, const wm_drv_flash_info_t *info)
         }
 
         if (ch == '\r' || ch == '\n') {
-            if (pos > 0U) {
+            if (pos > 0U || line_overflow) {
                 line[pos] = '\0';
 
-                if (strcasecmp(line, "dump") == 0) {
+                if (!line_overflow && command_is_dump(line)) {
                     int ret = wdmp_do_dump(flash, info);
                     if (ret == -2) {
                         wm_log_info("Dump canceled by receiver");
@@ -289,12 +299,17 @@ static void command_loop(wm_device_t *flash, const wm_drv_flash_info_t *info)
                         wm_log_info("Dump failed (code %d)", ret);
                     }
                 } else {
-                    wm_log_info("Unknown command '%s'. Available: dump", line);
+                    wm_log_info("Unknown or too long command. Available: dump");
                 }
                 pos = 0U;
+                line_overflow = 0;
             }
-        } else if (isprint((int)ch) && pos < CMD_LINE_MAX - 1U) {
-            line[pos++] = (char)ch;
+        } else if (isprint((int)ch)) {
+            if (pos < CMD_LINE_MAX - 1U) {
+                line[pos++] = (char)ch;
+            } else {
+                line_overflow = 1;
+            }
         } else {
             /* ignore other control bytes */
         }
