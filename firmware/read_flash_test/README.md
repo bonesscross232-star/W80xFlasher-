@@ -1,12 +1,12 @@
-# W80x Read-Only Flash Range Test
+# W80x Read-Only Full Flash Sequential Read Test
 
-A minimal WinnerMicro SDK application that verifies reads from multiple
-locations in the internal Flash of a W80x board.
+A minimal WinnerMicro SDK application that reads the complete internal Flash
+of a W80x board in fixed-size blocks and calculates a CRC32 over all bytes.
 
 ## Safety
 
-This is a **read-only** test. The source contains calls to the Flash read API
-only; it contains no Flash erase, write, or write-with-erase calls.
+This is a **read-only test**. The source calls the Flash read API only; it
+contains no Flash erase, write, or write-with-erase calls.
 
 Flashing this test application replaces the currently installed application
 image, so keep a known-good firmware image available for recovery. The probe
@@ -17,18 +17,20 @@ installation still writes the application image.
 
 1. Initializes the SDK device named `iflash`.
 2. Queries Flash capacity and geometry.
-3. Reads a range beginning 16 bytes before a page boundary, crossing multiple
-   pages. The range length is calculated from the reported page size.
-4. Reads 256 bytes from the unaligned offset `0x00010003`.
-5. Reads the final 256 bytes of the Flash device.
-6. Prints the CRC32 and first 32 bytes of each successful range.
-7. Prints `READ_ONLY_RANGE_TEST_OK` after all three reads succeed.
+3. Reads from offset zero to the reported end of Flash, without skipping
+   ranges, in blocks of up to 4096 bytes.
+4. Handles the final block even when the capacity is not a multiple of 4096.
+5. Updates one standard IEEE CRC32 across the complete sequence of bytes.
+6. Prints progress and a CRC32 for each completed prefix at 64 KiB intervals.
+7. Prints the total number of bytes read, final CRC32, and
+   `FULL_FLASH_READ_OK` only after the entire range succeeds.
 
 The address passed to `wm_drv_flash_read` is a byte offset from the beginning
 of the Flash device, not a CPU memory-mapped address.
 
-This is an SDK-driver test, **not yet the ROM-to-RAM read stub** required for
-the future Android backup workflow.
+This test verifies full-range reading inside the SDK application. It does not
+yet transmit raw Flash contents over UART and is **not yet the ROM-to-RAM read
+stub** required for the future Android backup workflow.
 
 ## Build
 
@@ -44,12 +46,12 @@ safe to flash onto W801 or W806.
 
 The output should contain:
 
-- `W80x read-only Flash range test started`
-- Flash size and geometry
-- `PAGE_CROSSING: READ_OK`
-- `ARBITRARY_OFFSET: READ_OK`
-- `FLASH_TAIL: READ_OK`
-- CRC32 and a short hexadecimal preview for each range
-- `READ_ONLY_RANGE_TEST_OK`
+- `W80x full Flash sequential read test started`
+- Flash capacity and geometry
+- `READ_PROGRESS` lines at approximately 64 KiB intervals
+- `TOTAL_BYTES_READ` equal to the reported Flash capacity
+- `FULL_FLASH_CRC32`
+- `FULL_FLASH_READ_OK`
 
+A read error prints `READ_FAILED` with the failing offset and stops the scan.
 No erase or write operation is performed by this test program.
