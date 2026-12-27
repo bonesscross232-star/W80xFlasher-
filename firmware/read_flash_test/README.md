@@ -1,13 +1,12 @@
-# W80x Read-Only Flash Test
+# W80x Read-Only Flash Range Test
 
-A minimal WinnerMicro SDK application intended to verify that the SDK Flash
-driver can read the Flash device on a W80x board.
+A minimal WinnerMicro SDK application that verifies reads from multiple
+locations in the internal Flash of a W80x board.
 
 ## Safety
 
-This is a **read-only** probe. The source contains no calls to Flash erase,
-write, or write-with-erase APIs. It reads only the first 256 bytes and prints
-them as hexadecimal log lines.
+This is a **read-only** test. The source contains calls to the Flash read API
+only; it contains no Flash erase, write, or write-with-erase calls.
 
 Flashing this test application replaces the currently installed application
 image, so keep a known-good firmware image available for recovery. The probe
@@ -18,12 +17,18 @@ installation still writes the application image.
 
 1. Initializes the SDK device named `iflash`.
 2. Queries Flash capacity and geometry.
-3. Reads 256 bytes starting at Flash offset `0x00000000`.
-4. Prints the bytes in the system log.
-5. Prints `READ_ONLY_PROBE_OK` when the read succeeds.
+3. Reads a range beginning 16 bytes before a page boundary, crossing multiple
+   pages. The range length is calculated from the reported page size.
+4. Reads 256 bytes from the unaligned offset `0x00010003`.
+5. Reads the final 256 bytes of the Flash device.
+6. Prints the CRC32 and first 32 bytes of each successful range.
+7. Prints `READ_ONLY_RANGE_TEST_OK` after all three reads succeed.
+
+The address passed to `wm_drv_flash_read` is a byte offset from the beginning
+of the Flash device, not a CPU memory-mapped address.
 
 This is an SDK-driver test, **not yet the ROM-to-RAM read stub** required for
-the future Android backup workflow. It validates the Flash read API first.
+the future Android backup workflow.
 
 ## Build
 
@@ -39,9 +44,12 @@ safe to flash onto W801 or W806.
 
 The output should contain:
 
-- `W80x read-only Flash probe started`
+- `W80x read-only Flash range test started`
 - Flash size and geometry
-- 16 lines of hexadecimal data
-- `READ_ONLY_PROBE_OK`
+- `PAGE_CROSSING: READ_OK`
+- `ARBITRARY_OFFSET: READ_OK`
+- `FLASH_TAIL: READ_OK`
+- CRC32 and a short hexadecimal preview for each range
+- `READ_ONLY_RANGE_TEST_OK`
 
 No erase or write operation is performed by this test program.
