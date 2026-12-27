@@ -378,6 +378,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         dumpJob?.let { if (it.isActive) it.cancel() }
     }
 
+    /** Скрыть строку результата дампа после терминальной фазы (кнопка «Скрыть»). */
+    fun dismissDumpResult() {
+        dumpProgress.value = null
+    }
+
     // ------------------------------------------------------------ монитор порта
 
     fun sendMonitorText(text: String, ending: String) {
