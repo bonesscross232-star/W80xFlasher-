@@ -13,5 +13,8 @@ if(NOT EXISTS "${SDK_PATH}/tools/cmake/project.cmake")
     message(FATAL_ERROR "Invalid SDK_PATH: tools/cmake/project.cmake was not found")
 endif()
 
+# Project name for the SDK build system (wm.py reads set(PROJECT_NAME ...)).
+set(PROJECT_NAME w80x_read_flash_test)
+
 include("${SDK_PATH}/tools/cmake/project.cmake")
 project(w80x_read_flash_test)

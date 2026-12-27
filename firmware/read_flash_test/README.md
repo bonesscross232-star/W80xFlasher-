@@ -1,46 +1,87 @@
-# W80x Read-Only Full Flash Sequential Read Test
+# W80x Read-Only Full Flash Sequential Read Test + WDMP Dump
 
-A minimal WinnerMicro SDK application that reads the complete internal Flash
-of a W80x board in fixed-size blocks and calculates a CRC32 over all bytes.
+A minimal WinnerMicro SDK application that:
+
+1. reads the complete internal Flash of a W80x board in fixed-size blocks
+   and calculates one standard IEEE CRC32 over the complete byte stream
+   (boot-time self-test);
+2. after the self-test, listens on UART0 for the `dump` command and streams
+   the full flash image using the **WDMP v1** binary protocol.
 
 ## Safety
 
-This is a **read-only test**. The source calls the Flash read API only; it
-contains no Flash erase, write, or write-with-erase calls.
+This is a **read-only test**. The source calls the Flash read API and the
+UART read/write APIs only; it contains no Flash erase, write, or
+write-with-erase calls.
 
 Flashing this test application replaces the currently installed application
-image, so keep a known-good firmware image available for recovery. The probe
-does not intentionally modify existing Flash data, but normal firmware
-installation still writes the application image.
+image, so keep a known-good firmware image available for recovery. The dump
+does not intentionally modify existing Flash data.
 
-## What it tests
+## Boot-time self-test
 
 1. Initializes the SDK device named `iflash`.
 2. Queries Flash capacity and geometry.
 3. Reads from offset zero to the reported end of Flash, without skipping
    ranges, in blocks of up to 4096 bytes.
-4. Handles the final block even when the capacity is not a multiple of 4096.
-5. Updates one standard IEEE CRC32 across the complete sequence of bytes.
-6. Prints progress and a CRC32 for each completed prefix at 64 KiB intervals.
-7. Prints the total number of bytes read, final CRC32, and
+4. Updates one standard IEEE CRC32 across the complete sequence of bytes.
+5. Prints progress and a prefix CRC32 at 64 KiB intervals.
+6. Prints the total number of bytes read, the final CRC32, and
    `FULL_FLASH_READ_OK` only after the entire range succeeds.
 
-The address passed to `wm_drv_flash_read` is a byte offset from the beginning
-of the Flash device, not a CPU memory-mapped address.
+## WDMP v1 dump protocol
 
-This test verifies full-range reading inside the SDK application. It does not
-yet transmit raw Flash contents over UART and is **not yet the ROM-to-RAM read
-stub** required for the future Android backup workflow.
+After the self-test the firmware prints:
 
-## Build
+```
+I/read_flash_test  Ready. Send 'dump' to stream the full flash dump (WDMP v1)
+```
 
-Use a compatible WinnerMicro `wm_iot_sdk` checkout and its documented
-toolchain. Set `WM_IOT_SDK_PATH` to the SDK root, then configure/build this
-directory using the SDK's normal project build procedure.
+Sending the line `dump` (CR/LF terminated) starts the transfer. All numbers
+in the protocol are **little-endian**.
 
-The exact chip target and toolchain must match the SDK revision and the
-physical W801/W806 board. Do not assume a W800 build artifact is automatically
-safe to flash onto W801 or W806.
+### Frame layout (24-byte header + payload)
+
+| Offset | Size | Field |
+|---|---|---|
+| 0 | 4 | magic `W`,`D`,`M`,`P` (0x57 0x44 0x4D 0x50) |
+| 4 | 1 | version = 1 |
+| 5 | 1 | type: 0x01 BEGIN, 0x02 DATA, 0x02 DATA, 0x03 END, 0x04 ABORT |
+| 6 | 2 | flags = 0 (reserved, e.g. for resume) |
+| 8 | 4 | seq — monotonic frame number; BEGIN is 0, DATA starts at 1 |
+| 12 | 4 | addr — absolute flash byte offset of the payload start |
+| 16 | 2 | payload_len |
+| 18 | 2 | hdr_crc16 — CRC16-CCITT/FALSE over header bytes 0..17 |
+| 20 | 4 | payload_crc32 — IEEE CRC32 of the payload |
+| 24 | … | payload |
+
+Payloads:
+
+- BEGIN: 8 bytes — `u32 total_size`, `u16 block_size`, `u16 reserved`;
+- DATA: raw flash bytes (`payload_len` ≤ `block_size` ≤ 4096), `addr` is the
+  absolute flash offset;
+- END: 8 bytes — `u32 total_size`, `u32 total_crc32` (IEEE CRC32 over the
+  whole image);
+- ABORT: no payload — sender gives up.
+
+### Flow control
+
+The receiver (Android app) acknowledges every frame with a single byte:
+
+- `0x06` ACK — frame accepted, send the next one;
+- `0x15` NAK — frame rejected (CRC mismatch); resend the same frame;
+- `0x18` CAN — abort the transfer.
+
+The firmware sends a frame, then waits up to 5 s for a control byte. Noise
+bytes are ignored. On NAK or timeout it resends the same frame, at most
+3 attempts per frame, then sends an ABORT frame and stops.
+
+Because every DATA frame carries its absolute flash `addr` and its own CRC32,
+the protocol detects gaps, duplicates and corruption; the absolute addressing
+also allows a future "resume from address X" extension without changing the
+frame format.
+
+The dump itself never calls erase or write on the flash.
 
 ## Expected log
 
@@ -52,6 +93,23 @@ The output should contain:
 - `TOTAL_BYTES_READ` equal to the reported Flash capacity
 - `FULL_FLASH_CRC32`
 - `FULL_FLASH_READ_OK`
+- `Ready. Send 'dump' to stream the full flash dump (WDMP v1)`
+- after a successful dump: `WDMP dump complete: <N> bytes, total CRC32 0x…`
 
 A read error prints `READ_FAILED` with the failing offset and stops the scan.
 No erase or write operation is performed by this test program.
+
+## Build
+
+Use a compatible WinnerMicro `wm_iot_sdk` checkout and its documented
+toolchain. Set `WM_IOT_SDK_PATH` to the SDK root, then build this directory
+using the SDK's normal project build procedure, e.g.:
+
+```bash
+python3 $WM_IOT_SDK_PATH/tools/wm/wm.py set-soc w800    # or w801s / w806
+python3 $WM_IOT_SDK_PATH/tools/wm/wm.py build
+```
+
+The exact chip target and toolchain must match the SDK revision and the
+physical W801/W806 board. Do not assume a W800 build artifact is automatically
+safe to flash onto W801 or W806.

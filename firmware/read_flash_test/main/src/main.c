@@ -1,20 +1,29 @@
 /*
- * W80x Read-Only Full Flash Sequential Read Test
+ * W80x Read-Only Full Flash Sequential Read Test + WDMP v1 dump server
  *
- * Reads the complete internal Flash in fixed-size blocks and calculates
- * one standard IEEE CRC32 over the complete byte stream.
+ * Part 1 (unchanged): reads the complete internal Flash in fixed-size blocks
+ * and calculates one standard IEEE CRC32 over the complete byte stream.
  *
- * SAFETY: this program contains no Flash erase or write calls.
+ * Part 2 (new): after the read test, the firmware enters a small command
+ * loop on UART0. The command "dump" streams the full flash image using the
+ * WDMP v1 binary protocol (framed blocks with per-block CRC32, ACK-based
+ * flow control, final END frame with the total size and total CRC32).
+ *
+ * SAFETY: this program contains no Flash erase or write calls. The dump
+ * only reads the flash and writes the bytes to UART0.
  */
 
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
+#include <ctype.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "wm_types.h"
 #include "wm_error.h"
 #include "wm_drv_flash.h"
+#include "wm_drv_uart.h"
 
 #define LOG_TAG "read_flash_test"
 #include "wm_log.h"
@@ -22,7 +31,30 @@
 #define READ_BLOCK_SIZE       4096U
 #define PROGRESS_INTERVAL     (64U * 1024U)
 
+/* ------------------- WDMP v1 protocol (shared with the Android app) ------- */
+
+#define WDMP_HDR_SIZE         24U   /* header bytes before payload           */
+#define WDMP_VERSION          0x01
+#define WDMP_TYPE_BEGIN       0x01
+#define WDMP_TYPE_DATA       0x02
+#define WDMP_TYPE_END         0x03
+#define WDMP_TYPE_ABORT       0x04
+#define WDMP_CTRL_ACK         0x06
+#define WDMP_CTRL_NAK         0x15
+#define WDMP_CTRL_CAN         0x18
+#define WDMP_SEND_RETRIES     3     /* attempts per frame (send + wait)     */
+#define WDMP_CTRL_TIMEOUT_MS  5000U /* max wait for ACK/NAK/CAN             */
+#define WDMP_BEGIN_PAYLOAD    8U
+#define WDMP_END_PAYLOAD      8U
+#define WDMP_UART_NAME        "uart0"
+#define WDMP_UART_RX_BUF     512U
+#define WDMP_UART_TX_BUF     8192U
+#define WDMP_DUMP_DONE_DELAY_MS 50  /* let the app resume its text reader    */
+
 static uint8_t s_read_buffer[READ_BLOCK_SIZE];
+static uint8_t s_frame[WDMP_HDR_SIZE + READ_BLOCK_SIZE];
+
+static wm_device_t *s_uart0;
 
 static uint32_t crc32_update(uint32_t crc, const uint8_t *data,
                              uint32_t length)
@@ -37,6 +69,240 @@ static uint32_t crc32_update(uint32_t crc, const uint8_t *data,
     return crc;
 }
 
+/* CRC16-CCITT/FALSE: poly 0x1021, init 0xFFFF, no reflection, no xorout. */
+static uint16_t crc16_ccitt(const uint8_t *data, uint32_t length)
+{
+    uint16_t crc = 0xFFFFU;
+
+    for (uint32_t i = 0; i < length; ++i) {
+        crc ^= (uint16_t)((uint16_t)data[i] << 8);
+        for (uint32_t bit = 0; bit < 8U; ++bit) {
+            crc = (uint16_t)((crc & 0x8000U)
+                                 ? ((crc << 1) ^ 0x1021U)
+                                 : (crc << 1));
+        }
+    }
+
+    return crc;
+}
+
+static void put_le16(uint8_t *dst, uint16_t value)
+{
+    dst[0] = (uint8_t)(value & 0xFFU);
+    dst[1] = (uint8_t)((value >> 8) & 0xFFU);
+}
+
+static void put_le32(uint8_t *dst, uint32_t value)
+{
+    dst[0] = (uint8_t)(value & 0xFFU);
+    dst[1] = (uint8_t)((value >> 8) & 0xFFU);
+    dst[2] = (uint8_t)((value >> 16) & 0xFFU);
+    dst[3] = (uint8_t)((value >> 24) & 0xFFU);
+}
+
+/*
+ * Send one WDMP frame (header + payload) to UART0.
+ * @return 0 on success, -1 on driver error.
+ */
+static int wdmp_send_frame(uint8_t type, uint32_t seq, uint32_t addr,
+                          const uint8_t *payload, uint16_t payload_len)
+{
+    uint8_t *h = s_frame;
+
+    h[0] = 'W';
+    h[1] = 'D';
+    h[2] = 'M';
+    h[3] = 'P';
+    h[4] = WDMP_VERSION;
+    h[5] = type;
+    put_le16(&h[6], 0U);             /* flags */
+    put_le32(&h[8], seq);
+    put_le32(&h[12], addr);
+    put_le16(&h[16], payload_len);
+    put_le16(&h[18], crc16_ccitt(h, 18U));
+    put_le32(&h[20], crc32_update(0xFFFFFFFFU, payload, payload_len) ^
+                                0xFFFFFFFFU);
+
+    if (payload_len > 0U && payload != NULL) {
+        memcpy(&h[WDMP_HDR_SIZE], payload, payload_len);
+    }
+
+    int written = wm_drv_uart_write(s_uart0, s_frame,
+                                   (uint32_t)WDMP_HDR_SIZE + payload_len);
+    return (written == (int)(WDMP_HDR_SIZE + payload_len)) ? 0 : -1;
+}
+
+/*
+ * Wait for a control byte (ACK/NAK/CAN) from the receiver.
+ * Noise bytes are ignored.
+ * @return the control byte, 0 on timeout.
+ */
+static int wdmp_wait_ctrl(void)
+{
+    uint8_t ch = 0U;
+    TickType_t started = xTaskGetTickCount();
+
+    for (;;) {
+        int len = wm_drv_uart_read(s_uart0, &ch, 1U, 100U);
+
+        if (len == 1 &&
+            (ch == WDMP_CTRL_ACK || ch == WDMP_CTRL_NAK ||
+             ch == WDMP_CTRL_CAN)) {
+            return (int)ch;
+        }
+
+        if ((xTaskGetTickCount() - started) * portTICK_PERIOD_MS >=
+            (TickType_t)WDMP_CTRL_TIMEOUT_MS) {
+            return 0; /* timeout */
+        }
+        /* noise byte or no data: keep waiting */
+    }
+}
+
+/*
+ * Send one frame and wait for its acknowledgement.
+ * @return 0 = ACKed, -1 = driver error, -2 = receiver sent CAN,
+ *         -3 = no ACK after WDMP_SEND_RETRIES attempts (ABORT sent).
+ */
+static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
+                                 const uint8_t *payload, uint16_t payload_len)
+{
+    for (uint32_t attempt = 0U; attempt < WDMP_SEND_RETRIES; ++attempt) {
+        if (wdmp_send_frame(type, seq, addr, payload, payload_len) != 0) {
+            return -1;
+        }
+
+        int ctl = wdmp_wait_ctrl();
+
+        if (ctl == WDMP_CTRL_ACK) {
+            return 0;
+        }
+        if (ctl == WDMP_CTRL_CAN) {
+            return -2;
+        }
+        /* NAK or timeout: resend the same frame */
+    }
+
+    /* give up: tell the receiver we stop, best effort */
+    (void)wdmp_send_frame(WDMP_TYPE_ABORT, seq, addr, NULL, 0U);
+    return -3;
+}
+
+/*
+ * Stream the whole flash image with the WDMP v1 protocol.
+ * @return 0 on success, negative error code otherwise.
+ */
+static int wdmp_do_dump(wm_device_t *flash, const wm_drv_flash_info_t *info)
+{
+    uint32_t total = info->flash_size;
+    uint32_t block_size =
+        (total < READ_BLOCK_SIZE) ? total : READ_BLOCK_SIZE;
+    uint32_t offset = 0U;
+    uint32_t seq = 0U;             /* BEGIN is frame 0 */
+    uint32_t crc = 0xFFFFFFFFU;
+    int ret;
+
+    uint8_t begin_payload[WDMP_BEGIN_PAYLOAD];
+    put_le32(&begin_payload[0], total);
+    put_le16(&begin_payload[4], (uint16_t)block_size);
+    put_le16(&begin_payload[6], 0U);
+
+    ret = wdmp_send_frame_retry(WDMP_TYPE_BEGIN, seq, 0U,
+                                begin_payload, (uint16_t)WDMP_BEGIN_PAYLOAD);
+    if (ret != 0) {
+        return (ret == -2) ? -2 : -3;
+    }
+
+    while (offset < total) {
+        uint32_t remaining = total - offset;
+        uint32_t chunk = (remaining > block_size) ? block_size : remaining;
+
+        ret = wm_drv_flash_read(flash, offset, s_read_buffer, chunk);
+        if (ret != WM_ERR_SUCCESS) {
+            (void)wdmp_send_frame_retry(WDMP_TYPE_ABORT, seq, offset, NULL, 0U);
+            return -4;
+        }
+
+        crc = crc32_update(crc, s_read_buffer, chunk);
+        seq++;
+
+        ret = wdmp_send_frame_retry(WDMP_TYPE_DATA, seq, offset,
+                                    s_read_buffer, (uint16_t)chunk);
+        if (ret != 0) {
+            return (ret == -2) ? -2 : -3;
+        }
+
+        offset += chunk;
+    }
+
+    uint8_t end_payload[WDMP_END_PAYLOAD];
+    put_le32(&end_payload[0], total);
+    put_le32(&end_payload[4], crc ^ 0xFFFFFFFFU);
+    seq++;
+
+    ret = wdmp_send_frame_retry(WDMP_TYPE_END, seq, total,
+                                end_payload, (uint16_t)WDMP_END_PAYLOAD);
+    if (ret != 0) {
+        return (ret == -2) ? -2 : -3;
+    }
+
+    /* let the app resume its text monitor before logging */
+    vTaskDelay(pdMS_TO_TICKS(WDMP_DUMP_DONE_DELAY_MS));
+    wm_log_info("WDMP dump complete: %u bytes, total CRC32 0x%08X",
+                (unsigned int)total,
+                (unsigned int)(crc ^ 0xFFFFFFFFU));
+    return 0;
+}
+
+/* ------------------------- UART0 command loop ---------------------------- */
+
+#define CMD_LINE_MAX 16
+
+/*
+ * Read lines from UART0. "dump" starts the WDMP dump; unknown commands
+ * are answered with a short hint. Runs forever.
+ */
+static void command_loop(wm_device_t *flash, const wm_drv_flash_info_t *info)
+{
+    char line[CMD_LINE_MAX];
+    uint32_t pos = 0U;
+
+    wm_log_info("Ready. Send 'dump' to stream the full flash dump (WDMP v1)");
+
+    for (;;) {
+        uint8_t ch = 0U;
+        int len = wm_drv_uart_read(s_uart0, &ch, 1U, 100U);
+
+        if (len != 1) {
+            continue; /* no data within 100 ms */
+        }
+
+        if (ch == '\r' || ch == '\n') {
+            if (pos > 0U) {
+                line[pos] = '\0';
+
+                if (strcasecmp(line, "dump") == 0) {
+                    int ret = wdmp_do_dump(flash, info);
+                    if (ret == -2) {
+                        wm_log_info("Dump canceled by receiver");
+                    } else if (ret != 0) {
+                        wm_log_info("Dump failed (code %d)", ret);
+                    }
+                } else {
+                    wm_log_info("Unknown command '%s'. Available: dump", line);
+                }
+                pos = 0U;
+            }
+        } else if (isprint((int)ch) && pos < CMD_LINE_MAX - 1U) {
+            line[pos++] = (char)ch;
+        } else {
+            /* ignore other control bytes */
+        }
+    }
+}
+
+/* ------------------------------- main ------------------------------------- */
+
 int main(void)
 {
     wm_device_t *flash = NULL;
@@ -49,6 +315,15 @@ int main(void)
     wm_log_info("W80x full Flash sequential read test started");
     wm_log_info("READ ONLY: no Flash erase or write operations are used");
     wm_log_info("Read block size: %u bytes", (unsigned int)READ_BLOCK_SIZE);
+
+    /* UART0: the same port carries the log output and the WDMP protocol.
+     * The driver RX buffer keeps the 'dump' trigger command even while the
+     * read test below is still running. */
+    s_uart0 = wm_drv_uart_init(WDMP_UART_NAME, WDMP_UART_RX_BUF,
+                               WDMP_UART_TX_BUF);
+    if (s_uart0 == NULL) {
+        wm_log_error("UART0 driver initialization failed");
+    }
 
     flash = wm_drv_flash_init("iflash");
     if (flash == NULL) {
@@ -107,6 +382,10 @@ int main(void)
     wm_log_info("FULL_FLASH_CRC32: 0x%08X",
                 (unsigned int)(crc ^ 0xFFFFFFFFU));
     wm_log_info("FULL_FLASH_READ_OK");
+
+    if (s_uart0 != NULL) {
+        command_loop(flash, &info);
+    }
 
 finished:
     while (1) {
