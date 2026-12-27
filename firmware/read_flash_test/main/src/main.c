@@ -90,10 +90,10 @@ int main(void)
         offset += chunk_length;
 
         if (offset >= next_progress || offset == info.flash_size) {
-            wm_log_info("READ_PROGRESS: %u/%u bytes (%.1f%%), prefix CRC32=0x%08X",
+            wm_log_info("READ_PROGRESS: %u/%u bytes (%u%%), prefix CRC32=0x%08X",
                         (unsigned int)offset,
                         (unsigned int)info.flash_size,
-                        (100.0f * (float)offset) / (float)info.flash_size,
+                        (unsigned int)((offset * 100U) / info.flash_size),
                         (unsigned int)(crc ^ 0xFFFFFFFFU));
 
             while (next_progress <= offset &&
