@@ -365,25 +365,35 @@ class MainActivity : AppCompatActivity() {
             val atBottom = !sv.canScrollVertically(1)
             val selectionStart = view.selectionStart
             val selectionEnd = view.selectionEnd
+            val oldText = view.text.toString()
+            val selectedText = if (
+                selectionStart >= 0 && selectionEnd >= 0 && selectionStart != selectionEnd
+            ) {
+                oldText.substring(
+                    minOf(selectionStart, selectionEnd),
+                    maxOf(selectionStart, selectionEnd)
+                )
+            } else null
             val oldScrollY = sv.scrollY
 
-            // setText() сбрасывает выделение. Сохраняем диапазон, чтобы
-            // периодическое обновление UART-лога не лишало пользователя
-            // возможности дочитать и скопировать выбранный фрагмент.
-            if (view.text.toString() != text) {
+            // setText() сбрасывает выделение. Восстанавливаем именно выбранный
+            // фрагмент, а не старые индексы: буфер монитора может обрезать начало.
+            if (oldText != text) {
                 view.text = text
-                if (selectionStart >= 0 && selectionEnd >= 0) {
-                    val length = view.text.length
-                    val start = selectionStart.coerceIn(0, length)
-                    val end = selectionEnd.coerceIn(0, length)
-                    if (start != end) {
+                if (!selectedText.isNullOrEmpty()) {
+                    val newStart = text.indexOf(selectedText)
+                    if (newStart >= 0) {
                         val spannable = view.text as? android.text.Spannable
-                        spannable?.let { android.text.Selection.setSelection(it, start, end) }
+                        spannable?.let {
+                            android.text.Selection.setSelection(
+                                it, newStart, newStart + selectedText.length
+                            )
+                        }
                     }
                 }
             }
 
-            if (atBottom && selectionStart < 0) {
+            if (atBottom && selectedText == null) {
                 sv.post { sv.fullScroll(View.FOCUS_DOWN) }
             } else {
                 sv.post { sv.scrollTo(sv.scrollX, oldScrollY) }
