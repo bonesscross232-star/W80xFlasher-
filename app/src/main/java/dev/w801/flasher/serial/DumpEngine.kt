@@ -141,9 +141,10 @@ class DumpEngine(
                                     "Нарушение порядка блоков: получен адрес ${frame.addr}, ожидался $received"
                                 )
                             }
-                            if (frame.payload.isEmpty() || frame.payload.size > blockSize) {
+                            val expectedLength = minOf(blockSize.toLong(), total - received).toInt()
+                            if (frame.payload.size != expectedLength) {
                                 throw DumpException(
-                                    "Недопустимая длина блока: ${frame.payload.size} (блок $blockSize)"
+                                    "Неверная длина блока: получено ${frame.payload.size}, ожидалось $expectedLength"
                                 )
                             }
                             try {
@@ -182,10 +183,13 @@ class DumpEngine(
                         }
                         val totalEnd = le32(frame.payload, 0)
                         val totalCrc = le32(frame.payload, 4)
-                        if (received != totalEnd) {
+                        if (received != total || totalEnd != total || received != totalEnd) {
                             throw DumpException(
-                                "Размер не совпал: получено $received байт, заявлено $totalEnd"
+                                "Размер не совпал: принято $received байт, BEGIN=$total, END=$totalEnd"
                             )
+                        }
+                        if (frame.addr != total) {
+                            throw DumpException("Неверный адрес END-кадра: ${frame.addr}, ожидался $total")
                         }
                         if (crc.value != totalCrc) {
                             throw DumpException(
@@ -257,9 +261,10 @@ class DumpEngine(
     }
 
     /** Ожидание BEGIN-кадра; шум до него отбрасывается. Возвращает (total, blockSize). */
-    private fun waitBegin(rd: PortReader): Pair<Long, Int> {
+    private suspend fun waitBegin(rd: PortReader): Pair<Long, Int> {
         val deadline = SystemClock.elapsedRealtime() + WAIT_BEGIN_TOTAL_MS
         while (true) {
+            currentCoroutineContext().ensureActive()
             val frame = try {
                 readFrameOrNull(rd, beginDeadline = deadline)
             } catch (e: DumpException) {
@@ -296,12 +301,13 @@ class DumpEngine(
      * (не сошлись CRC16 заголовка или CRC32 блока) — вызывающий отвечает NAK.
      * Структурные ошибки (версия, длина, таймаут данных) — фатальное исключение.
      */
-    private fun readFrameOrNull(rd: PortReader, beginDeadline: Long = 0L): Frame? {
+    private suspend fun readFrameOrNull(rd: PortReader, beginDeadline: Long = 0L): Frame? {
         // 1) ищем магию «WDMP», шум пропускаем
         var matched = 0
         while (matched < MAGIC.size) {
+            currentCoroutineContext().ensureActive()
             val waitingBegin = beginDeadline > 0
-            val b = rd.readByte(if (waitingBegin) WAIT_BEGIN_POLL_MS else BYTE_TIMEOUT_MS)
+            val b = rd.readByte(if (waitingBegin) WAIT_BEGIN_POLL_MS else 500)
             if (b < 0) {
                 if (waitingBegin) {
                     if (beginDeadline > 0 && SystemClock.elapsedRealtime() > beginDeadline) {
@@ -319,16 +325,12 @@ class DumpEngine(
         val rem = ByteArray(20)
         readFill(rd, rem)
 
-        val version = rem[0].toInt() and 0xFF
+        // CRC16 заголовка проверяем ДО использования длины payload.
+        // При повреждённом заголовке длина недостоверна: безопасно найти
+        // следующий кадр без потери синхронизации невозможно, поэтому
+        // завершаем приём и удаляем неполный файл.
         val type = rem[1].toInt() and 0xFF
         val len = le16(rem, 12)
-
-        if (version != VERSION) {
-            throw DumpException("Неподдерживаемая версия протокола: $version")
-        }
-        if (len > MAX_PAYLOAD) {
-            throw DumpException("Недопустимая длина кадра: $len")
-        }
 
         // CRC16 заголовка: байты кадра 0..17 = магия + rem[0..13]
         val crcInput = ByteArray(HDR_CRC_LEN)
@@ -337,7 +339,15 @@ class DumpEngine(
         // rem = байты кадра 4..23: ver(0) type(1) flags(2..3) seq(4..7)
         // addr(8..11) len(12..13) hdr_crc16(14..15) payload_crc32(16..19)
         if (crc16(crcInput) != le16(rem, 14)) {
-            return null    // повреждённый заголовок
+            throw DumpException("Повреждён заголовок WDMP (CRC16): безопасная синхронизация невозможна")
+        }
+
+        val version = rem[0].toInt() and 0xFF
+        if (version != VERSION) {
+            throw DumpException("Неподдерживаемая версия протокола: $version")
+        }
+        if (len > MAX_PAYLOAD) {
+            throw DumpException("Недопустимая длина кадра: $len")
         }
 
         val payload = ByteArray(len)
@@ -378,11 +388,17 @@ class DumpEngine(
         val payload: ByteArray
     )
 
-    private fun readFill(rd: PortReader, buf: ByteArray) {
+    private suspend fun readFill(rd: PortReader, buf: ByteArray) {
         var pos = 0
+        val deadline = SystemClock.elapsedRealtime() + BYTE_TIMEOUT_MS
         while (pos < buf.size) {
-            val b = rd.readByte(BYTE_TIMEOUT_MS)
-            if (b < 0) throw DumpException("Таймаут приёма данных в середине кадра")
+            currentCoroutineContext().ensureActive()
+            val remaining = deadline - SystemClock.elapsedRealtime()
+            if (remaining <= 0) {
+                throw DumpException("Таймаут приёма данных в середине кадра")
+            }
+            val b = rd.readByte(minOf(500L, remaining).toInt())
+            if (b < 0) continue
             buf[pos++] = b.toByte()
         }
     }
