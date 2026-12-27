@@ -20,9 +20,13 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
 import dev.w801.flasher.databinding.ActivityMainBinding
+import dev.w801.flasher.serial.DumpEngine
 import dev.w801.flasher.serial.FlashEngine
 import dev.w801.flasher.serial.SerialConnection
 import dev.w801.flasher.serial.W80xProtocol
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -34,6 +38,12 @@ class MainActivity : AppCompatActivity() {
     private val filePicker = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri -> uri?.let { model.pickFile(it) } }
+
+    // SAF-выбор файла для дампа: создаём новый документ (octet-stream),
+    // предложенное имя подставляем при запуске
+    private val dumpFilePicker = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri -> uri?.let { model.startDump(it) } }
 
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -216,6 +226,23 @@ class MainActivity : AppCompatActivity() {
         card.btnClear.setOnClickListener { model.clearMonitor() }
         card.btnRtsReset.setOnClickListener { model.pulseReset() }
         card.switchRts.setOnCheckedChangeListener { _, checked -> model.setRtsHold(checked) }
+
+        // приём дампа Flash: SAF-создание файла и запуск приёма
+        card.btnDump.setOnClickListener {
+            if (model.dumpRunning.value == true) return@setOnClickListener
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
+            try {
+                dumpFilePicker.launch("w80x_dump_$stamp.bin")
+            } catch (_: Exception) {
+                model.userMessage.value = "Не удалось открыть выбор файла"
+            }
+        }
+        // во время приёма — отменить (CAN + удаление частичного файла),
+        // после терминальной фазы — скрыть строку результата
+        card.btnDumpCancel.setOnClickListener {
+            if (model.dumpRunning.value == true) model.cancelDump()
+            else model.dismissDumpResult()
+        }
     }
 
     private fun sendFromEditor() {
@@ -291,6 +318,10 @@ class MainActivity : AppCompatActivity() {
             updateButtons()
         }
 
+        model.dumpRunning.observe(this) { _ -> updateButtons() }
+
+        model.dumpProgress.observe(this) { p -> renderDumpProgress(p) }
+
         model.flashProgress.observe(this) { p ->
             when {
                 p == null -> {
@@ -359,21 +390,82 @@ class MainActivity : AppCompatActivity() {
         return sb.toString()
     }
 
+    // ------------------------------------------------------------------ приём дампа: строка прогресса
+
+    /** Показ/обновление строки приёма дампа (null — скрыть). */
+    private fun renderDumpProgress(p: DumpEngine.DumpProgress?) {
+        val mon = binding.screenMonitor
+        if (p == null) {
+            mon.layoutDump.isVisible = false
+            return
+        }
+        mon.layoutDump.isVisible = true
+        mon.textDumpStatus.text = dumpStatusLine(p)
+
+        when (p.phase) {
+            DumpEngine.Phase.WAIT_BEGIN -> {
+                mon.progressDump.isVisible = true
+                mon.progressDump.isIndeterminate = true
+            }
+            else -> setDumpBar(p)
+        }
+
+        val terminal = p.phase == DumpEngine.Phase.DONE ||
+                p.phase == DumpEngine.Phase.FAILED ||
+                p.phase == DumpEngine.Phase.CANCELED
+        mon.btnDumpCancel.text = getString(
+            if (terminal) R.string.btn_dump_dismiss else R.string.btn_dump_cancel
+        )
+    }
+
+    private fun setDumpBar(p: DumpEngine.DumpProgress) {
+        val mon = binding.screenMonitor
+        if (p.bytesTotal > 0) {
+            mon.progressDump.isVisible = true
+            mon.progressDump.isIndeterminate = false
+            mon.progressDump.max = 100
+            mon.progressDump.progress = (p.bytesDone * 100 / p.bytesTotal).toInt()
+        } else {
+            mon.progressDump.isVisible = false
+        }
+    }
+
+    private fun dumpStatusLine(p: DumpEngine.DumpProgress): String {
+        if (p.phase == DumpEngine.Phase.RECEIVING && p.bytesTotal > 0) {
+            val sb = StringBuilder(p.message)
+            sb.append(' ')
+                .append(model.formatSize(p.bytesDone))
+                .append(" из ")
+                .append(model.formatSize(p.bytesTotal))
+                .append(" · ")
+                .append((p.bytesDone * 100 / p.bytesTotal).toInt())
+                .append('%')
+            if (p.speedBps > 0) {
+                sb.append(" · ").append(model.formatSize(p.speedBps)).append("/с")
+            }
+            return sb.toString()
+        }
+        return p.message
+    }
+
     private fun updateButtons() {
         val connected = model.serial.port != null
         val running = model.flashRunning.value == true
+        val dumping = model.dumpRunning.value == true
         val flash = binding.screenFlash
         val mon = binding.screenMonitor
 
-        flash.btnFlash.isEnabled = connected && !running && model.selectedFile.value != null
-        flash.btnTest.isEnabled = connected && !running
-        flash.btnConnect.isEnabled = !running
-        flash.btnPickFile.isEnabled = !running
-        flash.btnLoadDemoFirmware.isEnabled = !running
-        flash.spinnerBoard.isEnabled = !running
-        mon.btnSend.isEnabled = connected && !running
-        mon.btnRtsReset.isEnabled = connected && !running
-        mon.switchRts.isEnabled = connected && !running
+        // во время прошивания или приёма дампа операции исключают друг друга
+        flash.btnFlash.isEnabled = connected && !running && !dumping && model.selectedFile.value != null
+        flash.btnTest.isEnabled = connected && !running && !dumping
+        flash.btnConnect.isEnabled = !running && !dumping
+        flash.btnPickFile.isEnabled = !running && !dumping
+        flash.btnLoadDemoFirmware.isEnabled = !running && !dumping
+        flash.spinnerBoard.isEnabled = !running && !dumping
+        mon.btnSend.isEnabled = connected && !running && !dumping
+        mon.btnRtsReset.isEnabled = connected && !running && !dumping
+        mon.switchRts.isEnabled = connected && !running && !dumping
+        mon.btnDump.isEnabled = connected && !running && !dumping
     }
 
     // ------------------------------------------------------------------ вспомогательное
