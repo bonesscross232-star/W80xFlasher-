@@ -361,10 +361,32 @@ class MainActivity : AppCompatActivity() {
 
         model.monitorText.observe(this) { text ->
             val sv = mon.scrollMonitor
+            val view = mon.textMonitor
             val atBottom = !sv.canScrollVertically(1)
-            mon.textMonitor.text = text
-            if (atBottom) {
+            val selectionStart = view.selectionStart
+            val selectionEnd = view.selectionEnd
+            val oldScrollY = sv.scrollY
+
+            // setText() сбрасывает выделение. Сохраняем диапазон, чтобы
+            // периодическое обновление UART-лога не лишало пользователя
+            // возможности дочитать и скопировать выбранный фрагмент.
+            if (view.text.toString() != text) {
+                view.text = text
+                if (selectionStart >= 0 && selectionEnd >= 0) {
+                    val length = view.text.length
+                    val start = selectionStart.coerceIn(0, length)
+                    val end = selectionEnd.coerceIn(0, length)
+                    if (start != end) {
+                        val spannable = view.text as? android.text.Spannable
+                        spannable?.let { android.text.Selection.setSelection(it, start, end) }
+                    }
+                }
+            }
+
+            if (atBottom && selectionStart < 0) {
                 sv.post { sv.fullScroll(View.FOCUS_DOWN) }
+            } else {
+                sv.post { sv.scrollTo(sv.scrollX, oldScrollY) }
             }
         }
 
