@@ -94,6 +94,8 @@ class SerialConnection(private val context: Context) {
     private var readerThread: Thread? = null
     private val readerLock = ReentrantLock()
     private val readerCondition = readerLock.newCondition()
+    // Сериализует read() монитора с передачей владения портом движкам.
+    private val readerIoLock = Any()
 
     // ------------------------------------------------------------------ поиск устройств
 
@@ -265,7 +267,12 @@ class SerialConnection(private val context: Context) {
             if (!running) break
             val p = port ?: break
             try {
-                val n = p.read(buf, 20)
+                // Повторно проверяем pause уже под I/O-блокировкой: иначе
+                // поток мог пройти проверку выше и начать read() после того,
+                // как DumpEngine/FlashEngine получили порт.
+                val n = synchronized(readerIoLock) {
+                    if (!running || readerPaused) 0 else p.read(buf, 20)
+                }
                 if (n > 0) {
                     listener?.onSerialData(buf.copyOf(n))
                 }
@@ -301,12 +308,9 @@ class SerialConnection(private val context: Context) {
         } finally {
             readerLock.unlock()
         }
-        // текущий read() вернётся максимум через 20 мс — даём ему закончиться
-        try {
-            Thread.sleep(60)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
-        }
+        // Ждём завершения текущего read() и гарантируем, что после
+        // возврата из pauseReader() монитор больше не обращается к порту.
+        synchronized(readerIoLock) { /* barrier */ }
     }
 
     fun resumeReader() {
