@@ -347,7 +347,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         val resolver = getApplication<Application>().contentResolver
         dumpRunning.value = true
         dumpJob = viewModelScope.launch(Dispatchers.IO) {
-            val engine = DumpEngine(serial, ::logFlash) { p -> dumpProgress.postValue(p) }
+            val engine = DumpEngine(
+                serial,
+                ::logFlash,
+                expectedFlashBytes = board.value?.flashBytes
+            ) { p -> dumpProgress.postValue(p) }
             try {
                 engine.receiveDump(
                     openOutput = {
