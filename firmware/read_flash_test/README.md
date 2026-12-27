@@ -46,7 +46,7 @@ in the protocol are **little-endian**.
 |---|---|---|
 | 0 | 4 | magic `W`,`D`,`M`,`P` (0x57 0x44 0x4D 0x50) |
 | 4 | 1 | version = 1 |
-| 5 | 1 | type: 0x01 BEGIN, 0x02 DATA, 0x02 DATA, 0x03 END, 0x04 ABORT |
+| 5 | 1 | type: 0x01 BEGIN, 0x02 DATA, 0x03 END, 0x04 ABORT |
 | 6 | 2 | flags = 0 (reserved, e.g. for resume) |
 | 8 | 4 | seq — monotonic frame number; BEGIN is 0, DATA starts at 1 |
 | 12 | 4 | addr — absolute flash byte offset of the payload start |
