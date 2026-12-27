@@ -83,6 +83,12 @@
         android:background="@color/terminal_bg"
         android:fillViewport="true">
 
+        <!--
+            textIsSelectable: долгое нажатие выделяет текст, системное меню
+            предлагает «Копировать». Обычное перетаскивание по-прежнему
+            прокручивает ScrollView (выделение начинается только с долгого
+            нажатия), очистка и автопрокрутка работают как раньше.
+        -->
         <TextView
             android:id="@+id/text_monitor"
             android:layout_width="match_parent"
@@ -90,6 +96,7 @@
             android:fontFamily="monospace"
             android:padding="8dp"
             android:textColor="@color/terminal_text"
+            android:textIsSelectable="true"
             android:textSize="12sp" />
     </ScrollView>
 
