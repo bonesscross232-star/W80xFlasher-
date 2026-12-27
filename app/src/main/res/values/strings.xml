@@ -40,6 +40,11 @@
     <string name="btn_rts_reset">RTS-сброс</string>
     <string name="rts_switch">RTS (сброс)</string>
 
+    <!-- Приём дампа Flash -->
+    <string name="btn_dump">Дамп…</string>
+    <string name="btn_dump_cancel">Отмена</string>
+    <string name="btn_dump_dismiss">Скрыть</string>
+
     <!-- Навигация -->
     <string name="nav_flash">Прошивка</string>
     <string name="nav_monitor">Монитор</string>
