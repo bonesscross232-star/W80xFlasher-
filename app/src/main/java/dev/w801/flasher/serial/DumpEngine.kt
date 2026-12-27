@@ -1,0 +1,437 @@
+package dev.w801.flasher.serial
+
+import android.os.SystemClock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import java.io.IOException
+import java.io.OutputStream
+import java.util.zip.CRC32
+
+/**
+ * Приём дампа Flash платы W80x по протоколу WDMP v1
+ * (см. firmware/read_flash_test/README.md — формат кадра и управление
+ * потоком).
+ *
+ * Схема владения портом повторяет FlashEngine: фоновый поток чтения монитора
+ * приостанавливается (SerialConnection.pauseReader), портом единолично
+ * владеет движок и читает байты через PortReader; по окончании чтение
+ * монитора возобновляется. Текстовый режим и бинарный приём не смешиваются:
+ * пока идёт приём, сырые байты в текст монитора не попадают.
+ *
+ * Данные пишутся в OutputStream потоково, кадр за кадром — полный дамп
+ * не накапливается в памяти. Каждый кадр проверяется (CRC16 заголовка,
+ * CRC32 блока, непрерывность seq/addr, дубликаты и пропуски ловятся по seq).
+ * Приём считается успешным только после END-кадра, в котором сошлись общий
+ * размер и общая CRC32. При любой ошибке, таймауте, потере соединения или
+ * отмене частичный файл удаляется и файл не выдаётся за полноценный дамп.
+ *
+ * Протокол рассчитан на будущее возобновление: каждый DATA-кадр несёт
+ * абсолютный addr, так что продолжение с нужного смещения не потребует
+ * менять формат кадра.
+ */
+class DumpEngine(
+    private val conn: SerialConnection,
+    private val log: (String) -> Unit,
+    private val onProgress: (DumpProgress) -> Unit
+) {
+
+    enum class Phase { WAIT_BEGIN, RECEIVING, DONE, FAILED, CANCELED }
+
+    data class DumpProgress(
+        val phase: Phase,
+        val message: String = "",
+        val bytesDone: Long = 0,
+        val bytesTotal: Long = 0,
+        val speedBps: Long = 0
+    )
+
+    class DumpException(message: String) : Exception(message)
+
+    data class DumpResult(val totalBytes: Long, val totalCrc32: Long)
+
+    companion object {
+        // ---- WDMP v1 (синхронизировано с firmware/read_flash_test/main.c) ----
+        private val MAGIC = byteArrayOf(0x57, 0x44, 0x4D, 0x50) // "WDMP"
+        private const val VERSION = 1
+        private const val TYPE_BEGIN = 0x01
+        private const val TYPE_DATA = 0x02
+        private const val TYPE_END = 0x03
+        private const val TYPE_ABORT = 0x04
+        private const val CTRL_ACK = 0x06
+        private const val CTRL_NAK = 0x15
+        private const val CTRL_CAN = 0x18
+        private const val HDR_SIZE = 24
+        private const val HDR_CRC_LEN = 18
+        private const val MAX_PAYLOAD = 4096
+        private const val BEGIN_PAYLOAD = 8
+        private const val END_PAYLOAD = 8
+        private const val TRIGGER_CMD = "dump\r\n"
+
+        // ---- таймауты ----
+        private const val WAIT_BEGIN_TOTAL_MS = 90_000L   // прошивка может быть ещё в загрузочном тесте
+        private const val WAIT_BEGIN_POLL_MS = 500
+        private const val BYTE_TIMEOUT_MS = 10_000        // за один байт внутри кадра
+        private const val NAK_BUDGET = 3                  // повреждённых кадров подряд до отказа
+        private const val TAIL_READ_MS = 300L             // вычитать лог прошивки после END
+    }
+
+    private var reader: PortReader? = null
+
+    // ------------------------------------------------------------------ сценарий
+
+    /**
+     * Принять полный дамп Flash в выбранный файл.
+     *
+     * @param openOutput открывает выходной поток файла (вызывается после
+     *        успешного BEGIN-кадра).
+     * @param deleteOutput удаляет частичный файл при ошибке/отмене.
+     * @return итоговые размер и CRC32 принятого образа.
+     */
+    suspend fun receiveDump(openOutput: () -> OutputStream, deleteOutput: () -> Unit): DumpResult {
+        begin()
+        var output: OutputStream? = null
+        try {
+            val rd = reader!!
+
+            // Прошивка после загрузочного теста ждёт команду dump
+            conn.write(TRIGGER_CMD.toByteArray(Charsets.US_ASCII))
+            onProgress(DumpProgress(Phase.WAIT_BEGIN, "Ожидание начала передачи…"))
+            log("Отправлен триггер dump; жду BEGIN-кадр (до ${WAIT_BEGIN_TOTAL_MS / 1000} с — прошивка может ещё быть в загрузочном тесте)")
+
+            // ---- фаза 1: ожидание BEGIN --------------------------------------
+            val begin = waitBegin(rd)
+
+            output = openOutput()
+            val crc = CRC32()
+            var received = 0L
+            val total = begin.first
+            val blockSize = begin.second
+            var expectedSeq = 1L   // BEGIN — кадр 0, DATA идут с 1
+            var naksInRow = 0
+
+            onProgress(DumpProgress(Phase.RECEIVING, "Приём…", 0, total))
+            log("BEGIN: всего $total байт, блоки по $blockSize")
+
+            val start = SystemClock.elapsedRealtime()
+            var lastEmit = 0L
+
+            // ---- фаза 2: кадры DATA до END ---------------------------------
+            while (true) {
+                currentCoroutineContext().ensureActive()
+
+                val frame = readFrameOrNull(rd) ?: run {
+                    // повреждённый кадр (CRC16/CRC32): просим повтор
+                    sendCtrl(CTRL_NAK)
+                    naksInRow++
+                    if (naksInRow >= NAK_BUDGET) {
+                        throw DumpException(
+                            "Канал нестабилен: $NAK_BUDGET повреждённых кадра подряд"
+                        )
+                    }
+                    continue
+                }
+
+                when (frame.type) {
+                    TYPE_DATA -> {
+                        if (frame.seq == expectedSeq) {
+                            if (frame.addr != received) {
+                                throw DumpException(
+                                    "Нарушение порядка блоков: получен адрес ${frame.addr}, ожидался $received"
+                                )
+                            }
+                            if (frame.payload.isEmpty() || frame.payload.size > blockSize) {
+                                throw DumpException(
+                                    "Недопустимая длина блока: ${frame.payload.size} (блок $blockSize)"
+                                )
+                            }
+                            try {
+                                output.write(frame.payload)
+                            } catch (e: IOException) {
+                                throw DumpException("Ошибка записи файла: ${e.message}")
+                            }
+                            crc.update(frame.payload)
+                            received += frame.payload.size
+                            expectedSeq++
+                            naksInRow = 0
+                            sendCtrl(CTRL_ACK)
+
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - lastEmit >= 250) {
+                                lastEmit = now
+                                val speed = if (received > 0) received * 1000 / (now - start) else 0
+                                onProgress(
+                                    DumpProgress(Phase.RECEIVING, "Приём…", received, total, speed)
+                                )
+                            }
+                        } else if (frame.seq == expectedSeq - 1L) {
+                            // повтор уже принятого кадра: подтверждаем, ничего не пишем
+                            log("Повторный кадр seq=${frame.seq} — ACK без записи")
+                            sendCtrl(CTRL_ACK)
+                        } else {
+                            throw DumpException(
+                                "Пропуск кадров: получен seq=${frame.seq}, ожидался $expectedSeq"
+                            )
+                        }
+                    }
+
+                    TYPE_END -> {
+                        if (frame.payload.size != END_PAYLOAD) {
+                            throw DumpException("Неверная длина END-кадра")
+                        }
+                        val totalEnd = le32(frame.payload, 0)
+                        val totalCrc = le32(frame.payload, 4)
+                        if (received != totalEnd) {
+                            throw DumpException(
+                                "Размер не совпал: получено $received байт, заявлено $totalEnd"
+                            )
+                        }
+                        if (crc.value != totalCrc) {
+                            throw DumpException(
+                                "Общая CRC32 не совпала: получено 0x%08X, заявлено 0x%08X"
+                                    .format(crc.value, totalCrc)
+                            )
+                        }
+                        try {
+                            output.flush()
+                            output.close()
+                        } catch (e: IOException) {
+                            throw DumpException("Не удалось завершить запись файла: ${e.message}")
+                        }
+                        sendCtrl(CTRL_ACK)
+                        log("Дамп принят целиком: $totalEnd байт, CRC32 0x%08X".format(totalCrc))
+                        drainFirmwareTail(rd)
+                        onProgress(
+                            DumpProgress(
+                                Phase.DONE,
+                                "Готово: $totalEnd байт, CRC32 0x%08X — совпала".format(totalCrc),
+                                received, totalEnd
+                            )
+                        )
+                        return DumpResult(totalEnd, totalCrc)
+                    }
+
+                    TYPE_ABORT -> throw DumpException("Прошивка прервала передачу (ABORT)")
+
+                    else -> throw DumpException("Неожиданный тип кадра 0x%02X".format(frame.type))
+                }
+            }
+        } catch (e: CancellationException) {
+            bestEffortCancel()
+            closeAndDelete(output, deleteOutput)
+            onProgress(DumpProgress(Phase.CANCELED, "Приём отменён"))
+            throw e
+        } catch (e: DumpException) {
+            bestEffortCancel()
+            closeAndDelete(output, deleteOutput)
+            onProgress(DumpProgress(Phase.FAILED, e.message ?: "Ошибка приёма"))
+            throw e
+        } catch (e: IOException) {
+            bestEffortCancel()
+            closeAndDelete(output, deleteOutput)
+            onProgress(DumpProgress(Phase.FAILED, "Ошибка ввода-вывода: ${e.message}"))
+            throw DumpException("Ошибка ввода-вывода: ${e.message}")
+        } catch (e: Exception) {
+            bestEffortCancel()
+            closeAndDelete(output, deleteOutput)
+            onProgress(DumpProgress(Phase.FAILED, e.message ?: "Ошибка приёма"))
+            throw DumpException(e.message ?: "Ошибка приёма")
+        } finally {
+            finish()
+        }
+    }
+
+    // ------------------------------------------------------------------ фазы
+
+    private fun begin() {
+        val p = conn.port ?: throw DumpException("Порт не подключён")
+        conn.pauseReader()
+        reader = PortReader(p)
+    }
+
+    private fun finish() {
+        // ВАЖНО: в отличие от FlashEngine, RTS/DTR не трогаем — сброс платы
+        // во время приёма не нужен и вреден.
+        conn.resumeReader()
+    }
+
+    /** Ожидание BEGIN-кадра; шум до него отбрасывается. Возвращает (total, blockSize). */
+    private fun waitBegin(rd: PortReader): Pair<Long, Int> {
+        val deadline = SystemClock.elapsedRealtime() + WAIT_BEGIN_TOTAL_MS
+        while (true) {
+            val frame = try {
+                readFrameOrNull(rd, beginDeadline = deadline)
+            } catch (e: DumpException) {
+                if (e.message != "таймаут ожидания BEGIN") throw e
+                throw DumpException(
+                    "Прошивка не начала передачу за ${WAIT_BEGIN_TOTAL_MS / 1000} с. " +
+                        "Убедитесь, что на плате тестовая прошивка read_flash_test " +
+                        "(после загрузочного теста она пишет «Ready. Send 'dump'…»)."
+                )
+            }
+            if (frame != null) {
+                if (frame.type == TYPE_BEGIN && frame.payload.size == BEGIN_PAYLOAD) {
+                    val total = le32(frame.payload, 0)
+                    val block = le16(frame.payload, 4)
+                    if (total <= 0 || total > 16L * 1024 * 1024) {
+                        throw DumpException("Недопустимый размер дампа: $total байт")
+                    }
+                    if (block <= 0 || block > MAX_PAYLOAD) {
+                        throw DumpException("Недопустимый размер блока: $block")
+                    }
+                    return Pair(total, block)
+                }
+                // не BEGIN (повреждённый кадр уже вернулся бы null) — протокольная ошибка
+                sendCtrl(CTRL_NAK)
+            }
+            if (SystemClock.elapsedRealtime() > deadline) {
+                throw DumpException("Прошивка не начала передачу (таймаут ожидания BEGIN)")
+            }
+        }
+    }
+
+    /**
+     * Прочитать один кадр WDMP. Возвращает null, если кадр пришёл повреждённым
+     * (не сошлись CRC16 заголовка или CRC32 блока) — вызывающий отвечает NAK.
+     * Структурные ошибки (версия, длина, таймаут данных) — фатальное исключение.
+     */
+    private fun readFrameOrNull(rd: PortReader, beginDeadline: Long = 0L): Frame? {
+        // 1) ищем магию «WDMP», шум пропускаем
+        var matched = 0
+        while (matched < MAGIC.size) {
+            val waitingBegin = beginDeadline > 0
+            val b = rd.readByte(if (waitingBegin) WAIT_BEGIN_POLL_MS else BYTE_TIMEOUT_MS)
+            if (b < 0) {
+                if (waitingBegin) {
+                    if (beginDeadline > 0 && SystemClock.elapsedRealtime() > beginDeadline) {
+                        throw DumpException("таймаут ожидания BEGIN")
+                    }
+                    continue
+                }
+                throw DumpException("Таймаут приёма данных (нет байтов ${BYTE_TIMEOUT_MS / 1000} с)")
+            }
+            matched = if (b == (MAGIC[matched].toInt() and 0xFF)) matched + 1
+            else if (b == (MAGIC[0].toInt() and 0xFF)) 1 else 0
+        }
+
+        // 2) остаток заголовка (20 байт) + полезная нагрузка
+        val rem = ByteArray(20)
+        readFill(rd, rem)
+
+        val version = rem[0].toInt() and 0xFF
+        val type = rem[1].toInt() and 0xFF
+        val len = le16(rem, 12)
+
+        if (version != VERSION) {
+            throw DumpException("Неподдерживаемая версия протокола: $version")
+        }
+        if (len > MAX_PAYLOAD) {
+            throw DumpException("Недопустимая длина кадра: $len")
+        }
+
+        // CRC16 заголовка: байты кадра 0..17 = магия + rem[0..13]
+        val crcInput = ByteArray(HDR_CRC_LEN)
+        System.arraycopy(MAGIC, 0, crcInput, 0, 4)
+        System.arraycopy(rem, 0, crcInput, 4, 14)
+        // rem = байты кадра 4..23: ver(0) type(1) flags(2..3) seq(4..7)
+        // addr(8..11) len(12..13) hdr_crc16(14..15) payload_crc32(16..19)
+        if (crc16(crcInput) != le16(rem, 14)) {
+            return null    // повреждённый заголовок
+        }
+
+        val payload = ByteArray(len)
+        if (len > 0) readFill(rd, payload)
+
+        val crc = CRC32()
+        crc.update(payload)
+        if (crc.value != le32(rem, 16)) {
+            return null    // повреждён блок
+        }
+
+        return Frame(type, le32(rem, 4), le32(rem, 8), payload)
+    }
+
+    /** Дочитать байты после END: лог прошивки о завершении дампа. */
+    private suspend fun drainFirmwareTail(rd: PortReader) {
+        delay(120)   // прошивка печатает лог через 50 мс после ACK
+        val sb = StringBuilder()
+        val deadline = SystemClock.elapsedRealtime() + TAIL_READ_MS
+        while (SystemClock.elapsedRealtime() < deadline) {
+            val b = rd.readByte(50)
+            if (b < 0) continue
+            val ch = b.toChar()
+            if (ch == '\n' || ch == '\r' || ch == '\t' || ch in ' ' .. '~' || ch.code >= 0xA0) {
+                sb.append(ch)
+            }
+        }
+        val text = sb.toString().trim()
+        if (text.isNotEmpty()) log(text)
+    }
+
+    // ------------------------------------------------------------------ утилиты
+
+    private class Frame(
+        val type: Int,
+        val seq: Long,
+        val addr: Long,
+        val payload: ByteArray
+    )
+
+    private fun readFill(rd: PortReader, buf: ByteArray) {
+        var pos = 0
+        while (pos < buf.size) {
+            val b = rd.readByte(BYTE_TIMEOUT_MS)
+            if (b < 0) throw DumpException("Таймаут приёма данных в середине кадра")
+            buf[pos++] = b.toByte()
+        }
+    }
+
+    private fun sendCtrl(byte: Int) {
+        try {
+            conn.write(byteArrayOf(byte.toByte()), 200)
+        } catch (_: Exception) {
+            // канал уже мёртв — просто игнорируем
+        }
+    }
+
+    private fun bestEffortCancel() {
+        sendCtrl(CTRL_CAN)
+    }
+
+    private fun closeAndDelete(output: OutputStream?, deleteOutput: () -> Unit) {
+        try {
+            output?.close()
+        } catch (_: Exception) {
+        }
+        try {
+            deleteOutput()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun le16(b: ByteArray, off: Int): Int =
+        (b[off].toInt() and 0xFF) or ((b[off + 1].toInt() and 0xFF) shl 8)
+
+    private fun le32(b: ByteArray, off: Int): Long {
+        var v = 0L
+        for (i in 3 downTo 0) v = (v shl 8) or (b[off + i].toLong() and 0xFF)
+        return v
+    }
+
+    /** CRC16-CCITT/FALSE (poly 0x1021, init 0xFFFF) — как в прошивке. */
+    private fun crc16(data: ByteArray): Int {
+        var crc = 0xFFFF
+        for (byte in data) {
+            crc = crc xor ((byte.toInt() and 0xFF) shl 8)
+            repeat(8) {
+                crc = if (crc and 0x8000 != 0) {
+                    ((crc shl 1) xor 0x1021) and 0xFFFF
+                } else {
+                    (crc shl 1) and 0xFFFF
+                }
+            }
+        }
+        return crc and 0xFFFF
+    }
+}

@@ -11,6 +11,7 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.viewModelScope
 import com.hoho.android.usbserial.driver.UsbSerialDriver
+import dev.w801.flasher.serial.DumpEngine
 import dev.w801.flasher.serial.FlashEngine
 import dev.w801.flasher.serial.SerialConnection
 import dev.w801.flasher.serial.W80xProtocol
@@ -27,7 +28,7 @@ import java.util.Locale
 
 /**
  * Общая ViewModel: владеет USB-соединением, логом монитора, настройками и
- * задачей прошивки (переживает поворот экрана).
+ * задачами прошивки и приёма дампа (переживает поворот экрана).
  */
 class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.Listener {
 
@@ -55,6 +56,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     val userMessage = MutableLiveData("")
     val flashRunning = MutableLiveData(false)
 
+    /** Прогресс приёма дампа: null — приёма не было; терминальные фазы (DONE/FAILED/CANCELED) держатся до следующего приёма. */
+    val dumpProgress = MutableLiveData<DumpEngine.DumpProgress?>(null)
+    val dumpRunning = MutableLiveData(false)
+
     var flashBaud: Int = prefs.getInt("flash_baud", W80xProtocol.BASE_BAUD)
         private set
     var monitorBaud: Int = prefs.getInt("monitor_baud", W80xProtocol.BASE_BAUD)
@@ -65,6 +70,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         private set
 
     private var flashJob: Job? = null
+    private var dumpJob: Job? = null
 
     private val monitorBuf = StringBuilder()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -93,7 +99,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     fun setMonitorBaud(baud: Int) {
         monitorBaud = baud
         prefs.edit().putInt("monitor_baud", baud).apply()
-        if (serial.port != null && flashJob?.isActive != true) {
+        if (serial.port != null && flashJob?.isActive != true && dumpJob?.isActive != true) {
             viewModelScope.launch(Dispatchers.IO) {
                 try {
                     serial.setBaud(baud)
@@ -247,6 +253,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             return
         }
         if (flashJob?.isActive == true) return
+        if (dumpJob?.isActive == true) {
+            userMessage.value = "Дождитесь окончания приёма дампа"
+            return
+        }
         val b = board.value ?: Boards.W801
         if (f.targetBoardId != null && f.targetBoardId != b.id) {
             userMessage.value = "Образ предназначен для другой платы. Загрузите демо-прошивку заново."
@@ -265,6 +275,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             return
         }
         if (flashJob?.isActive == true) return
+        if (dumpJob?.isActive == true) {
+            userMessage.value = "Дождитесь окончания приёма дампа"
+            return
+        }
         startEngine { engine ->
             logFlash("=== Тест связи ===")
             val banner = engine.flashTest()
@@ -313,12 +327,67 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         }
     }
 
+    // ------------------------------------------------------------ приём дампа Flash
+
+    /**
+     * Начать приём дампа Flash по протоколу WDMP в файл [uri]
+     * (выбран через SAF, CreateDocument). Файл создаётся пустым и заполняется
+     * поточно; при ошибке или отмене частичный файл удаляется.
+     */
+    fun startDump(uri: Uri) {
+        if (serial.port == null) {
+            userMessage.value = "Сначала подключитесь к плате"
+            return
+        }
+        if (flashJob?.isActive == true) {
+            userMessage.value = "Дождитесь окончания прошивания"
+            return
+        }
+        if (dumpJob?.isActive == true) return
+        val resolver = getApplication<Application>().contentResolver
+        dumpRunning.value = true
+        dumpJob = viewModelScope.launch(Dispatchers.IO) {
+            val engine = DumpEngine(serial, ::logFlash) { p -> dumpProgress.postValue(p) }
+            try {
+                engine.receiveDump(
+                    openOutput = {
+                        resolver.openOutputStream(uri, "w")
+                            ?: throw IOException("Не удалось открыть выбранный файл для записи")
+                    },
+                    deleteOutput = {
+                        try {
+                            resolver.delete(uri, null, null)
+                        } catch (_: Exception) {
+                        }
+                    }
+                )
+            } catch (e: DumpEngine.DumpException) {
+                logFlash("ОШИБКА приёма дампа: ${e.message}")
+            } catch (e: CancellationException) {
+                logFlash("Приём дампа отменён")
+            } catch (e: Exception) {
+                logFlash("ОШИБКА приёма дампа: ${e.message}")
+            } finally {
+                dumpRunning.postValue(false)
+            }
+        }
+    }
+
+    /** Отменить приём дампа (движок отправит прошивке CAN и удалит частичный файл). */
+    fun cancelDump() {
+        dumpJob?.let { if (it.isActive) it.cancel() }
+    }
+
     // ------------------------------------------------------------ монитор порта
 
     fun sendMonitorText(text: String, ending: String) {
         if (text.isEmpty()) return
         if (serial.port == null) {
             userMessage.value = "Порт не подключён"
+            return
+        }
+        if (dumpJob?.isActive == true) {
+            userMessage.value = "Идёт приём дампа — отправка текста временно недоступна"
             return
         }
         val payload = (text + ending).toByteArray(Charsets.UTF_8)
@@ -362,8 +431,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     // ------------------------------------------------------------ SerialConnection.Listener
 
     override fun onSerialData(data: ByteArray) {
-        // во время прошивки лог пишет движок, сырые байты не дублируем
-        if (flashJob?.isActive == true) return
+        // во время прошивки лог пишет движок, сырые байты не дублируем;
+        // во время приёма дампа портом тоже владеет движок
+        if (flashJob?.isActive == true || dumpJob?.isActive == true) return
         val decoded = String(data, Charsets.UTF_8).replace("\r", "")
         val clean = StringBuilder(decoded.length)
         for (ch in decoded) {
