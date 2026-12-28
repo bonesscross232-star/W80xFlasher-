@@ -258,13 +258,14 @@ static int wdmp_do_dump(wm_device_t *flash, const wm_drv_flash_info_t *info)
 
 #define CMD_LINE_MAX 16
 
-static int command_is_dump(const char *line)
+static int command_is_dump(const char *line, uint32_t length)
 {
-    return tolower((unsigned char)line[0]) == 'd' &&
+    /* Do not inspect bytes beyond the received command length. */
+    return length == 4U &&
+           tolower((unsigned char)line[0]) == 'd' &&
            tolower((unsigned char)line[1]) == 'u' &&
            tolower((unsigned char)line[2]) == 'm' &&
-           tolower((unsigned char)line[3]) == 'p' &&
-           line[4] == '\0';
+           tolower((unsigned char)line[3]) == 'p';
 }
 
 /*
@@ -291,7 +292,7 @@ static void command_loop(wm_device_t *flash, const wm_drv_flash_info_t *info)
             if (pos > 0U || line_overflow) {
                 line[pos] = '\0';
 
-                if (!line_overflow && command_is_dump(line)) {
+                if (!line_overflow && command_is_dump(line, pos)) {
                     int ret = wdmp_do_dump(flash, info);
                     if (ret == -2) {
                         wm_log_info("Dump canceled by receiver");
@@ -331,13 +332,16 @@ int main(void)
     wm_log_info("READ ONLY: no Flash erase or write operations are used");
     wm_log_info("Read block size: %u bytes", (unsigned int)READ_BLOCK_SIZE);
 
-    /* UART0: the same port carries the log output and the WDMP protocol.
-     * The driver RX buffer keeps the 'dump' trigger command even while the
-     * read test below is still running. */
-    s_uart0 = wm_drv_uart_init(WDMP_UART_NAME, WDMP_UART_RX_BUF,
-                               WDMP_UART_TX_BUF);
-    if (s_uart0 == NULL) {
-        wm_log_error("UART0 driver initialization failed");
+    /* The SDK system startup already initializes CONFIG_LOG_PRINT_UART_DEVICE
+     * (UART0 in this project) for wm_log output. wm_drv_uart_init() explicitly
+     * rejects repeated initialization, so obtain and reuse the initialized
+     * device instead of trying to initialize UART0 a second time. */
+    s_uart0 = wm_dt_get_device_by_name(WDMP_UART_NAME);
+    if (s_uart0 == NULL || s_uart0->state != WM_DEV_ST_INITED) {
+        s_uart0 = NULL;
+        wm_log_error("UART0 is unavailable or not initialized by the SDK");
+    } else {
+        wm_log_info("UART0 ready: reusing SDK console device");
     }
 
     flash = wm_drv_flash_init("iflash");
