@@ -102,10 +102,11 @@ static void status_led_task(void *arg)
                       (phase_ms >= 180U && phase_ms < 270U));
             break;
         case LED_MODE_ERROR:
-            period_ms = 500U;
+            period_ms = 800U;
             phase_ms = now_ms % period_ms;
-            led_on = (phase_ms < 70U ||
-                      (phase_ms >= 140U && phase_ms < 210U));
+            led_on = (phase_ms < 60U ||
+                      (phase_ms >= 120U && phase_ms < 180U) ||
+                      (phase_ms >= 240U && phase_ms < 300U));
             break;
         case LED_MODE_IDLE:
         default:
