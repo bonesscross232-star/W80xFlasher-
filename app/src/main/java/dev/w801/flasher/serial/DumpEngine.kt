@@ -426,13 +426,23 @@ class DumpEngine(
     private fun sendCtrl(byte: Int) {
         try {
             conn.write(byteArrayOf(byte.toByte()), 200)
-        } catch (_: Exception) {
-            // канал уже мёртв — просто игнорируем
+        } catch (e: Exception) {
+            val name = when (byte) {
+                CTRL_ACK -> "ACK"
+                CTRL_NAK -> "NAK"
+                CTRL_CAN -> "CAN"
+                else -> "control 0x%02X".format(byte)
+            }
+            throw DumpException("Не удалось отправить $name в плату: ${e.message}")
         }
     }
 
     private fun bestEffortCancel() {
-        sendCtrl(CTRL_CAN)
+        // Ошибка отправки CAN не должна скрывать исходную причину сбоя.
+        try {
+            sendCtrl(CTRL_CAN)
+        } catch (_: Exception) {
+        }
     }
 
     private fun closeAndDelete(output: OutputStream?, deleteOutput: () -> Unit) {
