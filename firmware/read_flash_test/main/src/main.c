@@ -68,6 +68,21 @@ static uint8_t s_wdmp_rx_first_count = 0U;
 
 static uint8_t s_wdmp_rx_last = 0U;
 
+/* TX_DONE callback byte counter. Updated only from the UART ISR callback. */
+static volatile uint32_t s_wdmp_tx_done_bytes = 0U;
+static int s_wdmp_tx_callback_registered = 0;
+
+static void wdmp_uart_event_callback(wm_device_t *dev,
+                                     wm_drv_uart_evt_t *event,
+                                     void *user_data)
+{
+    (void)dev;
+    (void)user_data;
+    if (event != NULL && event->type == WM_DRV_UART_TX_DONE) {
+        s_wdmp_tx_done_bytes += event->len;
+    }
+}
+
 /*
  * WDMP diagnostic trace. Events are buffered in RAM and printed only after
  * the binary exchange has stopped, so text can never corrupt UART0 frames.
@@ -79,7 +94,9 @@ enum {
     WDMP_TRACE_FRAME_TX = 3U,
     WDMP_TRACE_WAIT_CTRL = 4U,
     WDMP_TRACE_RX_BYTE = 5U,
-    WDMP_TRACE_CTRL_RESULT = 6U
+    WDMP_TRACE_CTRL_RESULT = 6U,
+    WDMP_TRACE_TX_CALLBACK = 7U,
+    WDMP_TRACE_TX_GUARD = 8U
 };
 typedef struct {
     uint32_t tick;
@@ -158,6 +175,18 @@ static void wdmp_trace_dump(void)
                         (unsigned int)i, (unsigned int)e->tick,
                         (unsigned int)e->type, (unsigned int)e->seq,
                         (unsigned int)e->value);
+            break;
+        case WDMP_TRACE_TX_CALLBACK:
+            wm_log_info("WDMP_TRACE[%u] t=%u TX_CALLBACK type=0x%02X seq=%u done_bytes=%u expected=%u",
+                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)e->type, (unsigned int)e->seq,
+                        (unsigned int)e->value, (unsigned int)e->extra);
+            break;
+        case WDMP_TRACE_TX_GUARD:
+            wm_log_info("WDMP_TRACE[%u] t=%u TX_GUARD type=0x%02X seq=%u delay_ms=%u",
+                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)e->type, (unsigned int)e->seq,
+                        (unsigned int)e->extra);
             break;
         default:
             wm_log_info("WDMP_TRACE[%u] t=%u UNKNOWN event=%u",
@@ -241,9 +270,48 @@ static int wdmp_send_frame(uint8_t type, uint32_t seq, uint32_t addr,
     }
 
     uint32_t frame_length = (uint32_t)WDMP_HDR_SIZE + payload_len;
+    uint32_t tx_done_before = s_wdmp_tx_done_bytes;
     int written = wm_drv_uart_write(s_uart0, s_frame, frame_length);
     s_wdmp_tx_write_result = written;
     wdmp_trace(WDMP_TRACE_FRAME_TX, type, seq, written, frame_length);
+
+    /*
+     * The SDK TX_DONE event means bytes were handed to the hardware FIFO,
+     * not that the final stop bit has left the pin. For BEGIN/ABORT only,
+     * record the callback byte count and wait a conservative 8N1 wire-time
+     * guard after the callback. This is diagnostic only; it is not presented
+     * as electrical proof of the TX waveform.
+     */
+    if (written == (int)frame_length &&
+        (type == WDMP_TYPE_BEGIN || type == WDMP_TYPE_ABORT) &&
+        s_wdmp_tx_callback_registered) {
+        TickType_t started = xTaskGetTickCount();
+        uint32_t done_bytes;
+        do {
+            done_bytes = (uint32_t)(s_wdmp_tx_done_bytes - tx_done_before);
+            if (done_bytes >= frame_length) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(1U));
+        } while ((xTaskGetTickCount() - started) * portTICK_PERIOD_MS < 500U);
+
+        done_bytes = (uint32_t)(s_wdmp_tx_done_bytes - tx_done_before);
+        wdmp_trace(WDMP_TRACE_TX_CALLBACK, type, seq,
+                   (int32_t)done_bytes, frame_length);
+
+        if (done_bytes >= frame_length) {
+            uint32_t baudrate = 115200U;
+            (void)wm_drv_uart_get_baudrate(s_uart0, &baudrate);
+            if (baudrate == 0U) {
+                baudrate = 115200U;
+            }
+            uint32_t guard_ms =
+                ((frame_length * 10U * 1000U) + baudrate - 1U) / baudrate + 2U;
+            wdmp_trace(WDMP_TRACE_TX_GUARD, type, seq, 0, guard_ms);
+            vTaskDelay(pdMS_TO_TICKS(guard_ms));
+        }
+    }
+
     return (written == (int)frame_length) ? 0 : -1;
 }
 
@@ -523,6 +591,12 @@ int main(void)
         wm_log_error("UART0 is unavailable or not initialized by the SDK");
     } else {
         wm_log_info("UART0 ready: reusing SDK console device");
+        int cb_ret = wm_drv_uart_register_callback(s_uart0,
+                                                   wdmp_uart_event_callback,
+                                                   NULL);
+        s_wdmp_tx_callback_registered = (cb_ret == WM_ERR_SUCCESS);
+        wm_log_info("UART0 TX callback registration: %d",
+                    cb_ret);
     }
 
     flash = wm_drv_flash_init("iflash");
