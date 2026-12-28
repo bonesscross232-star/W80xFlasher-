@@ -271,8 +271,6 @@ static const char *wdmp_ctrl_name(int ctl)
 static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
                                  const uint8_t *payload, uint16_t payload_len)
 {
-    int last_ctl = 0;
-
     for (uint32_t attempt = 0U; attempt < WDMP_SEND_RETRIES; ++attempt) {
         s_wdmp_last_type = type;
         s_wdmp_last_seq = seq;
@@ -288,7 +286,6 @@ static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
         /* Keep UART0 binary-only until the transfer has ended. */
         s_led_mode = LED_MODE_WDMP_WAIT;
         int ctl = wdmp_wait_ctrl();
-        last_ctl = ctl;
         s_wdmp_last_control = ctl;
 
         if (ctl == WDMP_CTRL_ACK) {
