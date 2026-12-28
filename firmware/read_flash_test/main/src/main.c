@@ -179,6 +179,8 @@ static const char *wdmp_ctrl_name(int ctl)
 static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
                                  const uint8_t *payload, uint16_t payload_len)
 {
+    int last_ctl = 0;
+
     for (uint32_t attempt = 0U; attempt < WDMP_SEND_RETRIES; ++attempt) {
         if (wdmp_send_frame(type, seq, addr, payload, payload_len) != 0) {
             wm_log_error("WDMP TX failed: type=0x%02X seq=%u attempt=%u",
@@ -188,6 +190,7 @@ static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
         }
 
         int ctl = wdmp_wait_ctrl();
+        last_ctl = ctl;
 
         /* Text diagnostics are emitted only between binary WDMP frames.
          * The Android receiver scans for the WDMP magic and skips this text. */
@@ -211,6 +214,9 @@ static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
 
     /* give up: tell the receiver we stop, best effort */
     (void)wdmp_send_frame(WDMP_TYPE_ABORT, seq, addr, NULL, 0U);
+    wm_log_error("WDMP ABORT sent: frame type=0x%02X seq=%u; last control=%s (0x%02X)",
+                 (unsigned int)type, (unsigned int)seq,
+                 wdmp_ctrl_name(last_ctl), (unsigned int)last_ctl);
     return -3;
 }
 
