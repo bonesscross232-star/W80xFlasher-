@@ -54,6 +54,14 @@ static uint8_t s_frame[WDMP_HDR_SIZE + READ_BLOCK_SIZE];
 
 static wm_device_t *s_uart0;
 
+/* Last WDMP transaction diagnostics; printed only after binary transfer stops. */
+static int s_wdmp_last_write_result = -1;
+static int s_wdmp_last_ctrl = 0;
+static uint32_t s_wdmp_attempts = 0U;
+static uint8_t s_wdmp_last_type = 0U;
+static uint32_t s_wdmp_last_seq = 0U;
+static uint32_t s_wdmp_expected_write = 0U;
+
 static uint32_t crc32_update(uint32_t crc, const uint8_t *data,
                              uint32_t length)
 {
@@ -125,9 +133,11 @@ static int wdmp_send_frame(uint8_t type, uint32_t seq, uint32_t addr,
         memcpy(&h[WDMP_HDR_SIZE], payload, payload_len);
     }
 
-    int written = wm_drv_uart_write(s_uart0, s_frame,
-                                   (uint32_t)WDMP_HDR_SIZE + payload_len);
-    return (written == (int)(WDMP_HDR_SIZE + payload_len)) ? 0 : -1;
+    uint32_t frame_length = (uint32_t)WDMP_HDR_SIZE + payload_len;
+    int written = wm_drv_uart_write(s_uart0, s_frame, frame_length);
+    s_wdmp_last_write_result = written;
+    s_wdmp_expected_write = frame_length;
+    return (written == (int)frame_length) ? 0 : -1;
 }
 
 /*
@@ -174,12 +184,20 @@ static int wdmp_wait_ctrl(void)
 static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
                                  const uint8_t *payload, uint16_t payload_len)
 {
+    s_wdmp_last_type = type;
+    s_wdmp_last_seq = seq;
+    s_wdmp_attempts = 0U;
+    s_wdmp_last_ctrl = 0;
+    s_wdmp_last_write_result = -1;
+
     for (uint32_t attempt = 0U; attempt < WDMP_SEND_RETRIES; ++attempt) {
+        s_wdmp_attempts = attempt + 1U;
         if (wdmp_send_frame(type, seq, addr, payload, payload_len) != 0) {
             return -1;
         }
 
         int ctl = wdmp_wait_ctrl();
+        s_wdmp_last_ctrl = ctl;
 
         if (ctl == WDMP_CTRL_ACK) {
             return 0;
@@ -302,9 +320,22 @@ static void command_loop(wm_device_t *flash, const wm_drv_flash_info_t *info)
                 if (!line_overflow && command_is_dump(line, pos)) {
                     int ret = wdmp_do_dump(flash, info);
                     if (ret == -2) {
-                        wm_log_info("Dump canceled by receiver");
+                        wm_log_info("WDMP canceled by receiver: type=0x%02X seq=%u attempts=%u write=%d/%u last_ctrl=0x%02X",
+                                    (unsigned int)s_wdmp_last_type,
+                                    (unsigned int)s_wdmp_last_seq,
+                                    (unsigned int)s_wdmp_attempts,
+                                    s_wdmp_last_write_result,
+                                    (unsigned int)s_wdmp_expected_write,
+                                    (unsigned int)s_wdmp_last_ctrl);
                     } else if (ret != 0) {
-                        wm_log_info("Dump failed (code %d)", ret);
+                        wm_log_error("WDMP failed: code=%d type=0x%02X seq=%u attempts=%u write=%d/%u last_ctrl=0x%02X",
+                                     ret,
+                                     (unsigned int)s_wdmp_last_type,
+                                     (unsigned int)s_wdmp_last_seq,
+                                     (unsigned int)s_wdmp_attempts,
+                                     s_wdmp_last_write_result,
+                                     (unsigned int)s_wdmp_expected_write,
+                                     (unsigned int)s_wdmp_last_ctrl);
                     }
                 } else {
                     wm_log_info("Unknown or too long command. Available: dump");
