@@ -41,7 +41,7 @@ A small FreeRTOS task updates the LED independently of the UART dump routine:
 | Repeated fast flashes | Flash read in progress |
 | One short pulse in the transfer pattern | WDMP frame transmission |
 | Double flashes with a pause | Waiting for the Android ACK/NAK/CAN response |
-| Repeating double flashes | Transfer error or cancellation |
+| Repeating triple flashes | Transfer error or cancellation |
 
 The LED is only a visual diagnostic. It does not indicate individual CPU
 instructions or measure CPU load. The indicator is intended for the W801 kit;
