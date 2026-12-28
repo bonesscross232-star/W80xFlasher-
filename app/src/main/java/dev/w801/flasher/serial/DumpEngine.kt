@@ -3,7 +3,6 @@ package dev.w801.flasher.serial
 import android.os.SystemClock
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import java.io.IOException
 import java.io.OutputStream
@@ -33,7 +32,7 @@ import java.util.zip.CRC32
  */
 class DumpEngine(
     private val conn: SerialConnection,
-    private val log: (String) -> Unit,
+    private val sink: (String) -> Unit,
     private val expectedFlashBytes: Long? = null,
     private val onProgress: (DumpProgress) -> Unit
 ) {
@@ -75,13 +74,21 @@ class DumpEngine(
 
         // ---- таймауты ----
         private const val WAIT_BEGIN_TOTAL_MS = 90_000L   // прошивка может быть ещё в загрузочном тесте
-        private const val WAIT_BEGIN_POLL_MS = 500
         private const val BYTE_TIMEOUT_MS = 10_000        // за один байт внутри кадра
         private const val NAK_BUDGET = 3                  // повреждённых кадров подряд до отказа
         private const val TAIL_READ_MS = 3000L             // вычитать лог прошивки после END
     }
 
     private var reader: PortReader? = null
+
+    /**
+     * Все диагностические строки помечаются временем (elapsedRealtime, мс):
+     * так лог приложения можно сопоставлять с t=… из трассировки прошивки
+     * и видно, когда именно пришёл каждый пакет USB.
+     */
+    private fun log(line: String) {
+        sink("[${SystemClock.elapsedRealtime()} ms] $line")
+    }
 
     // ------------------------------------------------------------------ сценарий
 
@@ -232,6 +239,14 @@ class DumpEngine(
                         throw FirmwareAbortException("Прошивка прервала передачу (ABORT)")
                     }
 
+                    TYPE_BEGIN -> {
+                        // Повтор BEGIN: прошивка не успела получить первый ACK
+                        // и повторила кадр. Новый ACK не шлём — иначе прошивка
+                        // примет его за подтверждение первого DATA-кадра и
+                        // пропустит блок.
+                        log("Повторный BEGIN-кадр seq=${frame.seq} — игнорирую (ACK уже был отправлен)")
+                    }
+
                     else -> throw DumpException("Неожиданный тип кадра 0x%02X".format(frame.type))
                 }
             }
@@ -351,6 +366,7 @@ class DumpEngine(
     private suspend fun readFrameOrNull(rd: PortReader, beginDeadline: Long = 0L): Frame? {
         // 1) ищем магию «WDMP», шум пропускаем
         var matched = 0
+        var idleReads = 0
         val scanDeadline = if (beginDeadline > 0) beginDeadline
             else SystemClock.elapsedRealtime() + BYTE_TIMEOUT_MS
         while (matched < MAGIC.size) {
@@ -361,7 +377,17 @@ class DumpEngine(
                 throw DumpException("Таймаут приёма данных (нет байтов ${BYTE_TIMEOUT_MS / 1000} с)")
             }
             val b = rd.readByte(minOf(500L, remaining).toInt())
-            if (b < 0) continue
+            if (b < 0) {
+                if (beginDeadline > 0) {
+                    // «Сердцебиение»: доказательство, что цикл чтения жив,
+                    // даже если ни одного байта не приходит.
+                    idleReads++
+                    if (idleReads % 10 == 0) {
+                        log("WDMP: ожидание BEGIN — $idleReads пустых чтений по 500 мс")
+                    }
+                }
+                continue
+            }
             matched = if (b == (MAGIC[matched].toInt() and 0xFF)) matched + 1
             else if (b == (MAGIC[0].toInt() and 0xFF)) 1 else 0
         }
@@ -407,7 +433,7 @@ class DumpEngine(
         val seq = le32(rem, 4)
         val addr = le32(rem, 8)
         log("WDMP header OK: ver=$version type=0x%02X seq=$seq addr=$addr len=$len hdrCRC=0x%04X"
-            .format(type, seq, addr, len, actualHeaderCrc))
+            .format(type, actualHeaderCrc))
         if (version != VERSION) {
             throw DumpException("Неподдерживаемая версия протокола: $version")
         }
@@ -423,18 +449,20 @@ class DumpEngine(
         val expectedPayloadCrc = le32(rem, 16)
         if (crc.value != expectedPayloadCrc) {
             log("WDMP payload CRC32 НЕ совпала: type=0x%02X seq=$seq len=$len вычислено=0x%08X принято=0x%08X"
-                .format(type, seq, len, crc.value, expectedPayloadCrc))
+                .format(type, len, crc.value, expectedPayloadCrc))
             return null    // повреждён блок
         }
 
         log("WDMP frame OK: type=0x%02X seq=$seq addr=$addr payload=$len CRC32=0x%08X"
-            .format(type, seq, addr, len, crc.value))
+            .format(type, crc.value))
         return Frame(type, seq, addr, payload)
     }
 
     /** Дочитать байты после END: лог прошивки о завершении дампа. */
     private suspend fun drainFirmwareTail(rd: PortReader) {
-        delay(120)   // прошивка печатает лог через 50 мс после ACK
+        // Читаем сразу, без слепой задержки: буфер USB-приёма без
+        // выставленного запроса вмещает всего ~230 байт, и любая пауза
+        // гарантированно теряет начало диагностического вывода прошивки.
         val sb = StringBuilder()
         val deadline = SystemClock.elapsedRealtime() + TAIL_READ_MS
         while (SystemClock.elapsedRealtime() < deadline) {
