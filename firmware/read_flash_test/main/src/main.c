@@ -56,6 +56,7 @@ static wm_device_t *s_uart0;
 
 /* Last WDMP transaction diagnostics; printed only after binary transfer stops. */
 static int s_wdmp_last_write_result = -1;
+static int s_wdmp_tx_write_result = -1;
 static int s_wdmp_last_ctrl = 0;
 static uint32_t s_wdmp_attempts = 0U;
 static uint8_t s_wdmp_last_type = 0U;
@@ -135,8 +136,7 @@ static int wdmp_send_frame(uint8_t type, uint32_t seq, uint32_t addr,
 
     uint32_t frame_length = (uint32_t)WDMP_HDR_SIZE + payload_len;
     int written = wm_drv_uart_write(s_uart0, s_frame, frame_length);
-    s_wdmp_last_write_result = written;
-    s_wdmp_expected_write = frame_length;
+    s_wdmp_tx_write_result = written;
     return (written == (int)frame_length) ? 0 : -1;
 }
 
@@ -192,7 +192,10 @@ static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
 
     for (uint32_t attempt = 0U; attempt < WDMP_SEND_RETRIES; ++attempt) {
         s_wdmp_attempts = attempt + 1U;
-        if (wdmp_send_frame(type, seq, addr, payload, payload_len) != 0) {
+        int tx_status = wdmp_send_frame(type, seq, addr, payload, payload_len);
+        s_wdmp_last_write_result = s_wdmp_tx_write_result;
+        s_wdmp_expected_write = (uint32_t)WDMP_HDR_SIZE + payload_len;
+        if (tx_status != 0) {
             return -1;
         }
 
