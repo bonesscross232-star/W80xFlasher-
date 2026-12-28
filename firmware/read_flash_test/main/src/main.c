@@ -42,8 +42,22 @@
 #define WDMP_CTRL_ACK         0x06
 #define WDMP_CTRL_NAK         0x15
 #define WDMP_CTRL_CAN         0x18
-#define WDMP_SEND_RETRIES     3     /* attempts per frame (send + wait)     */
-#define WDMP_CTRL_TIMEOUT_MS  5000U /* max wait for ACK/NAK/CAN             */
+#define WDMP_SEND_RETRIES     3     /* attempts per DATA/END frame (send + wait) */
+#define WDMP_CTRL_TIMEOUT_MS  5000U /* max wait for ACK/NAK/CAN (DATA/END)       */
+/*
+ * BEGIN is retried far more aggressively than DATA/END: the Android side
+ * cannot start the transfer until it receives BEGIN, so a lost BEGIN stalls
+ * the whole dump. ~110 attempts x (settle + wait) ~= 83 s, which stays
+ * inside the app's 90 s BEGIN-wait window.
+ *
+ * WDMP_BEGIN_TX_SETTLE_MS is a diagnostic: it gives the BEGIN frame time to
+ * leave the UART before the ACK polling loop starts. If the polling loop is
+ * what prevents the frame from reaching the wire, this delay fixes the
+ * handshake; if the frame is lost elsewhere, the behaviour does not change.
+ */
+#define WDMP_BEGIN_RETRIES             110U
+#define WDMP_BEGIN_CTRL_TIMEOUT_MS     500U
+#define WDMP_BEGIN_TX_SETTLE_MS        250U
 #define WDMP_BEGIN_PAYLOAD    8U
 #define WDMP_END_PAYLOAD      8U
 #define WDMP_UART_NAME        "uart0"
@@ -64,7 +78,7 @@ static uint32_t s_wdmp_last_seq = 0U;
 static uint32_t s_wdmp_expected_write = 0U;
 static uint32_t s_wdmp_rx_count = 0U;
 static uint8_t s_wdmp_rx_first[4] = { 0U, 0U, 0U, 0U };
-static uint8_t s_wdmp_rx_first_count = 0U;
+static uint32_t s_wdmp_rx_first_count = 0U;
 
 static uint8_t s_wdmp_rx_last = 0U;
 
@@ -86,6 +100,8 @@ static void wdmp_uart_event_callback(wm_device_t *dev,
 /*
  * WDMP diagnostic trace. Events are buffered in RAM and printed only after
  * the binary exchange has stopped, so text can never corrupt UART0 frames.
+ * The buffer is a ring: when it overflows, the most recent events are kept
+ * and the number of dropped events is reported.
  */
 #define WDMP_TRACE_CAP 96U
 enum {
@@ -96,7 +112,8 @@ enum {
     WDMP_TRACE_RX_BYTE = 5U,
     WDMP_TRACE_CTRL_RESULT = 6U,
     WDMP_TRACE_TX_CALLBACK = 7U,
-    WDMP_TRACE_TX_GUARD = 8U
+    WDMP_TRACE_TX_GUARD = 8U,
+    WDMP_TRACE_SETTLE = 9U
 };
 typedef struct {
     uint32_t tick;
@@ -120,11 +137,18 @@ static void wdmp_trace_reset(void)
 static void wdmp_trace(uint8_t event, uint8_t type, uint32_t seq,
                        int32_t value, uint32_t extra)
 {
-    if (s_wdmp_trace_count >= WDMP_TRACE_CAP) {
+    uint32_t index;
+
+    if (s_wdmp_trace_count < WDMP_TRACE_CAP) {
+        index = s_wdmp_trace_count;
+    } else {
+        /* Ring: overwrite the oldest entry, count it as dropped. */
+        index = s_wdmp_trace_count % WDMP_TRACE_CAP;
         s_wdmp_trace_dropped++;
-        return;
     }
-    wdmp_trace_entry_t *e = &s_wdmp_trace[s_wdmp_trace_count++];
+    s_wdmp_trace_count++;
+
+    wdmp_trace_entry_t *e = &s_wdmp_trace[index];
     e->tick = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
     e->event = event;
     e->type = type;
@@ -136,61 +160,76 @@ static void wdmp_trace(uint8_t event, uint8_t type, uint32_t seq,
 
 static void wdmp_trace_dump(void)
 {
+    uint32_t kept = (s_wdmp_trace_count < WDMP_TRACE_CAP)
+                        ? s_wdmp_trace_count
+                        : WDMP_TRACE_CAP;
+    uint32_t first_slot = (s_wdmp_trace_count < WDMP_TRACE_CAP)
+                              ? 0U
+                              : (s_wdmp_trace_count % WDMP_TRACE_CAP);
+
     wm_log_info("WDMP_TRACE_BEGIN entries=%u dropped=%u",
-                (unsigned int)s_wdmp_trace_count,
+                (unsigned int)kept,
                 (unsigned int)s_wdmp_trace_dropped);
-    for (uint32_t i = 0U; i < s_wdmp_trace_count; ++i) {
-        const wdmp_trace_entry_t *e = &s_wdmp_trace[i];
+    for (uint32_t k = 0U; k < kept; ++k) {
+        uint32_t slot = (first_slot + k) % WDMP_TRACE_CAP;
+        uint32_t number = s_wdmp_trace_count - kept + k;
+        const wdmp_trace_entry_t *e = &s_wdmp_trace[slot];
         switch (e->event) {
         case WDMP_TRACE_COMMAND:
             wm_log_info("WDMP_TRACE[%u] t=%u COMMAND accepted",
-                        (unsigned int)i, (unsigned int)e->tick);
+                        (unsigned int)number, (unsigned int)e->tick);
             break;
         case WDMP_TRACE_ATTEMPT:
             wm_log_info("WDMP_TRACE[%u] t=%u ATTEMPT type=0x%02X seq=%u attempt=%d",
-                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)number, (unsigned int)e->tick,
                         (unsigned int)e->type, (unsigned int)e->seq,
                         (int)e->value);
             break;
         case WDMP_TRACE_FRAME_TX:
             wm_log_info("WDMP_TRACE[%u] t=%u UART_TX type=0x%02X seq=%u write=%d expected=%u",
-                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)number, (unsigned int)e->tick,
                         (unsigned int)e->type, (unsigned int)e->seq,
                         (int)e->value, (unsigned int)e->extra);
             break;
         case WDMP_TRACE_WAIT_CTRL:
             wm_log_info("WDMP_TRACE[%u] t=%u WAIT_CTRL type=0x%02X seq=%u timeout_ms=%u",
-                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)number, (unsigned int)e->tick,
                         (unsigned int)e->type, (unsigned int)e->seq,
                         (unsigned int)e->extra);
             break;
         case WDMP_TRACE_RX_BYTE:
             wm_log_info("WDMP_TRACE[%u] t=%u UART_RX type=0x%02X seq=%u byte=0x%02X rx_count=%u",
-                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)number, (unsigned int)e->tick,
                         (unsigned int)e->type, (unsigned int)e->seq,
                         (unsigned int)e->value, (unsigned int)e->extra);
             break;
         case WDMP_TRACE_CTRL_RESULT:
             wm_log_info("WDMP_TRACE[%u] t=%u CTRL_RESULT type=0x%02X seq=%u ctrl=0x%02X",
-                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)number, (unsigned int)e->tick,
                         (unsigned int)e->type, (unsigned int)e->seq,
                         (unsigned int)e->value);
             break;
         case WDMP_TRACE_TX_CALLBACK:
             wm_log_info("WDMP_TRACE[%u] t=%u TX_CALLBACK type=0x%02X seq=%u done_bytes=%u expected=%u",
-                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)number, (unsigned int)e->tick,
                         (unsigned int)e->type, (unsigned int)e->seq,
                         (unsigned int)e->value, (unsigned int)e->extra);
             break;
         case WDMP_TRACE_TX_GUARD:
             wm_log_info("WDMP_TRACE[%u] t=%u TX_GUARD type=0x%02X seq=%u delay_ms=%u",
-                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)number, (unsigned int)e->tick,
+                        (unsigned int)e->type, (unsigned int)e->seq,
+                        (unsigned int)e->extra);
+            break;
+        case WDMP_TRACE_SETTLE:
+            wm_log_info("WDMP_TRACE[%u] t=%u TX_SETTLE type=0x%02X seq=%u delay_ms=%u",
+                        (unsigned int)number, (unsigned int)e->tick,
                         (unsigned int)e->type, (unsigned int)e->seq,
                         (unsigned int)e->extra);
             break;
         default:
             wm_log_info("WDMP_TRACE[%u] t=%u UNKNOWN event=%u",
-                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)number, (unsigned int)e->tick,
                         (unsigned int)e->event);
             break;
         }
@@ -320,12 +359,12 @@ static int wdmp_send_frame(uint8_t type, uint32_t seq, uint32_t addr,
  * Noise bytes are ignored.
  * @return the control byte, 0 on timeout.
  */
-static int wdmp_wait_ctrl(void)
+static int wdmp_wait_ctrl(uint32_t timeout_ms)
 {
     uint8_t ch = 0U;
     TickType_t started = xTaskGetTickCount();
     wdmp_trace(WDMP_TRACE_WAIT_CTRL, s_wdmp_last_type, s_wdmp_last_seq,
-               0, WDMP_CTRL_TIMEOUT_MS);
+               0, timeout_ms);
 
     for (;;) {
         int len = wm_drv_uart_read(s_uart0, &ch, 1U, 100U);
@@ -350,9 +389,9 @@ static int wdmp_wait_ctrl(void)
         }
 
         if ((xTaskGetTickCount() - started) * portTICK_PERIOD_MS >=
-            (TickType_t)WDMP_CTRL_TIMEOUT_MS) {
+            (TickType_t)timeout_ms) {
             wdmp_trace(WDMP_TRACE_CTRL_RESULT, s_wdmp_last_type,
-                       s_wdmp_last_seq, 0, WDMP_CTRL_TIMEOUT_MS);
+                       s_wdmp_last_seq, 0, timeout_ms);
             return 0; /* timeout */
         }
         /* noise byte or no data: keep waiting */
@@ -361,20 +400,21 @@ static int wdmp_wait_ctrl(void)
 
 /*
  * Send one frame and wait for its acknowledgement.
- * @return 0 = ACKed, -1 = driver error, -2 = receiver sent CAN,
- *         -3 = no ACK after WDMP_SEND_RETRIES attempts (ABORT sent).
- */
-/*
- * Send one frame and wait for its acknowledgement.
  * IMPORTANT: Do not print text to UART0 anywhere in this function.
  * The Android receiver is reading a binary WDMP frame while we wait for ACK;
  * even a log line between TX and ACK corrupts the frame in the receive stream.
  *
+ * @param max_attempts   send+wait attempts before giving up.
+ * @param ctrl_timeout_ms max wait for a control byte after each attempt.
+ * @param tx_settle_ms   optional pause between the transmission and the
+ *                       first control-byte read (diagnostic for BEGIN).
  * @return 0 = ACKed, -1 = driver error, -2 = receiver sent CAN,
- *         -3 = no ACK after WDMP_SEND_RETRIES attempts (ABORT sent).
+ *         -3 = no ACK after max_attempts attempts (ABORT sent).
  */
 static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
-                                 const uint8_t *payload, uint16_t payload_len)
+                                 const uint8_t *payload, uint16_t payload_len,
+                                 uint32_t max_attempts, uint32_t ctrl_timeout_ms,
+                                 uint32_t tx_settle_ms)
 {
     s_wdmp_last_type = type;
     s_wdmp_last_seq = seq;
@@ -386,7 +426,7 @@ static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
     s_wdmp_rx_last = 0U;
     memset(s_wdmp_rx_first, 0, sizeof(s_wdmp_rx_first));
 
-    for (uint32_t attempt = 0U; attempt < WDMP_SEND_RETRIES; ++attempt) {
+    for (uint32_t attempt = 0U; attempt < max_attempts; ++attempt) {
         s_wdmp_attempts = attempt + 1U;
         wdmp_trace(WDMP_TRACE_ATTEMPT, type, seq,
                    (int32_t)s_wdmp_attempts, 0U);
@@ -397,7 +437,16 @@ static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
             return -1;
         }
 
-        int ctl = wdmp_wait_ctrl();
+        /*
+         * Diagnostic settle: let the frame leave the UART before the ACK
+         * polling loop starts. Only BEGIN uses a non-zero delay.
+         */
+        if (tx_settle_ms > 0U) {
+            wdmp_trace(WDMP_TRACE_SETTLE, type, seq, 0, tx_settle_ms);
+            vTaskDelay(pdMS_TO_TICKS(tx_settle_ms));
+        }
+
+        int ctl = wdmp_wait_ctrl(ctrl_timeout_ms);
         s_wdmp_last_ctrl = ctl;
 
         if (ctl == WDMP_CTRL_ACK) {
@@ -434,7 +483,9 @@ static int wdmp_do_dump(wm_device_t *flash, const wm_drv_flash_info_t *info)
     put_le16(&begin_payload[6], 0U);
 
     ret = wdmp_send_frame_retry(WDMP_TYPE_BEGIN, seq, 0U,
-                                begin_payload, (uint16_t)WDMP_BEGIN_PAYLOAD);
+                                begin_payload, (uint16_t)WDMP_BEGIN_PAYLOAD,
+                                WDMP_BEGIN_RETRIES, WDMP_BEGIN_CTRL_TIMEOUT_MS,
+                                WDMP_BEGIN_TX_SETTLE_MS);
     if (ret != 0) {
         return (ret == -2) ? -2 : -3;
     }
@@ -445,7 +496,8 @@ static int wdmp_do_dump(wm_device_t *flash, const wm_drv_flash_info_t *info)
 
         ret = wm_drv_flash_read(flash, offset, s_read_buffer, chunk);
         if (ret != WM_ERR_SUCCESS) {
-            (void)wdmp_send_frame_retry(WDMP_TYPE_ABORT, seq, offset, NULL, 0U);
+            (void)wdmp_send_frame_retry(WDMP_TYPE_ABORT, seq, offset, NULL, 0U,
+                                        WDMP_SEND_RETRIES, WDMP_CTRL_TIMEOUT_MS, 0U);
             return -4;
         }
 
@@ -453,7 +505,8 @@ static int wdmp_do_dump(wm_device_t *flash, const wm_drv_flash_info_t *info)
         seq++;
 
         ret = wdmp_send_frame_retry(WDMP_TYPE_DATA, seq, offset,
-                                    s_read_buffer, (uint16_t)chunk);
+                                    s_read_buffer, (uint16_t)chunk,
+                                    WDMP_SEND_RETRIES, WDMP_CTRL_TIMEOUT_MS, 0U);
         if (ret != 0) {
             return (ret == -2) ? -2 : -3;
         }
@@ -467,7 +520,8 @@ static int wdmp_do_dump(wm_device_t *flash, const wm_drv_flash_info_t *info)
     seq++;
 
     ret = wdmp_send_frame_retry(WDMP_TYPE_END, seq, total,
-                                end_payload, (uint16_t)WDMP_END_PAYLOAD);
+                                end_payload, (uint16_t)WDMP_END_PAYLOAD,
+                                WDMP_SEND_RETRIES, WDMP_CTRL_TIMEOUT_MS, 0U);
     if (ret != 0) {
         return (ret == -2) ? -2 : -3;
     }
