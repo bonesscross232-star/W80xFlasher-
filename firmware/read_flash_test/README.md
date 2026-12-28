@@ -84,6 +84,27 @@ frame format.
 
 The dump itself never calls erase or write on the flash.
 
+## WDMP diagnostics
+
+During a WDMP operation, the Android app logs:
+- the exact trigger command bytes sent to the board;
+- each USB read returned by the serial driver (byte count and up to the first 48 bytes in HEX);
+- each ACK/NAK/CAN control byte before and after the serial write call;
+- frame parsing, sequence, address, payload length, and CRC validation.
+
+The firmware buffers handshake events in RAM while binary transfer is active.
+It prints the trace only after the binary exchange stops, so diagnostic text
+cannot be inserted into a WDMP frame. The trace includes command acceptance,
+frame type/sequence, UART write result versus expected length, each received
+byte, ACK/NAK/CAN result, and control-byte timeout. The trace has a bounded
+buffer; any overflow is reported as a dropped-event count.
+
+A successful return from the Android USB write call or firmware UART write
+call confirms only that the respective driver call completed; it does not
+prove that the byte was observed electrically at the other end. The firmware
+UART_RX trace is the confirmation that a control byte reached the MCU UART
+driver. Electrical confirmation still requires measurement at the UART pins.
+
 ## Expected log
 
 The output should contain:
