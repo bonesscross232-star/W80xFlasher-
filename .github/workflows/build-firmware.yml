@@ -74,7 +74,7 @@ jobs:
             "https://doc.winnermicro.net/download/tools/linux/csky-elfabiv2-tools-x86_64-minilibc-20210423.tar.gz" \
             -o "$RUNNER_TEMP/csky-toolchain.tar.gz"
           tar -xzf "$RUNNER_TEMP/csky-toolchain.tar.gz" -C "$RUNNER_TEMP/csky"
-          TOOLCHAIN_GCC="$(find "$RUNNER_TEMP/csky" -type f -path '*/bin/csky-elfabiv2-gcc' -print -quit)"
+          TOOLCHAIN_GCC="$(find "$RUNNER_TEMP/csky" -path '*/bin/csky-elfabiv2-gcc' -print -quit)"
           if [ -z "$TOOLCHAIN_GCC" ]; then
             echo "Не найден csky-elfabiv2-gcc в архиве toolchain"
             find "$RUNNER_TEMP/csky" -maxdepth 3 -type f | head -100
