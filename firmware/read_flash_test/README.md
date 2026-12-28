@@ -30,27 +30,6 @@ does not intentionally modify existing Flash data.
 7. Prints the total number of bytes read, the final CRC32, and
    `FULL_FLASH_READ_OK` only after the entire range succeeds.
 
-## Visual status indicator (W801 kit)
-
-The test firmware uses the onboard W801 LED1 on PB5 (GPIO 21, active high).
-A small FreeRTOS task updates the LED independently of the UART dump routine:
-
-| LED pattern | Meaning |
-|---|---|
-| One short flash about once per second | Idle / command loop |
-| Repeated fast flashes | Flash read in progress |
-| One short pulse in the transfer pattern | WDMP frame transmission |
-| Double flashes with a pause | Waiting for the Android ACK/NAK/CAN response |
-| Repeating triple flashes | Transfer error or cancellation |
-
-The LED is only a visual diagnostic. It does not indicate individual CPU
-instructions or measure CPU load. The indicator is intended for the W801 kit;
-the PB5 LED connection is not confirmed on the W806 kit.
-
-During WDMP transfer, UART0 carries binary frames and control bytes only.
-Firmware diagnostics are retained in RAM and printed after a failed/canceled
-transfer, so text logging cannot intentionally be interleaved with WDMP frames.
-
 ## WDMP v1 dump protocol
 
 After the self-test the firmware prints:
