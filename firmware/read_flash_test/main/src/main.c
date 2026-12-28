@@ -62,6 +62,10 @@ static uint32_t s_wdmp_attempts = 0U;
 static uint8_t s_wdmp_last_type = 0U;
 static uint32_t s_wdmp_last_seq = 0U;
 static uint32_t s_wdmp_expected_write = 0U;
+static uint32_t s_wdmp_rx_count = 0U;
+static uint8_t s_wdmp_rx_first[4] = { 0U, 0U, 0U, 0U };
+static uint8_t s_wdmp_rx_first_count = 0U;
+static uint8_t s_wdmp_rx_last = 0U;
 
 static uint32_t crc32_update(uint32_t crc, const uint8_t *data,
                              uint32_t length)
@@ -153,10 +157,19 @@ static int wdmp_wait_ctrl(void)
     for (;;) {
         int len = wm_drv_uart_read(s_uart0, &ch, 1U, 100U);
 
-        if (len == 1 &&
-            (ch == WDMP_CTRL_ACK || ch == WDMP_CTRL_NAK ||
-             ch == WDMP_CTRL_CAN)) {
-            return (int)ch;
+        if (len == 1) {
+            if (s_wdmp_rx_count < UINT32_MAX) {
+                s_wdmp_rx_count++;
+            }
+            if (s_wdmp_rx_first_count < sizeof(s_wdmp_rx_first)) {
+                s_wdmp_rx_first[s_wdmp_rx_first_count++] = ch;
+            }
+            s_wdmp_rx_last = ch;
+
+            if (ch == WDMP_CTRL_ACK || ch == WDMP_CTRL_NAK ||
+                ch == WDMP_CTRL_CAN) {
+                return (int)ch;
+            }
         }
 
         if ((xTaskGetTickCount() - started) * portTICK_PERIOD_MS >=
@@ -189,6 +202,10 @@ static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
     s_wdmp_attempts = 0U;
     s_wdmp_last_ctrl = 0;
     s_wdmp_last_write_result = -1;
+    s_wdmp_rx_count = 0U;
+    s_wdmp_rx_first_count = 0U;
+    s_wdmp_rx_last = 0U;
+    memset(s_wdmp_rx_first, 0, sizeof(s_wdmp_rx_first));
 
     for (uint32_t attempt = 0U; attempt < WDMP_SEND_RETRIES; ++attempt) {
         s_wdmp_attempts = attempt + 1U;
@@ -331,14 +348,20 @@ static void command_loop(wm_device_t *flash, const wm_drv_flash_info_t *info)
                                     (unsigned int)s_wdmp_expected_write,
                                     (unsigned int)s_wdmp_last_ctrl);
                     } else if (ret != 0) {
-                        wm_log_error("WDMP failed: code=%d type=0x%02X seq=%u attempts=%u write=%d/%u last_ctrl=0x%02X",
+                        wm_log_error("WDMP failed: code=%d type=0x%02X seq=%u attempts=%u write=%d/%u last_ctrl=0x%02X rx=%u first=%02X%02X%02X%02X last=%02X",
                                      ret,
                                      (unsigned int)s_wdmp_last_type,
                                      (unsigned int)s_wdmp_last_seq,
                                      (unsigned int)s_wdmp_attempts,
                                      s_wdmp_last_write_result,
                                      (unsigned int)s_wdmp_expected_write,
-                                     (unsigned int)s_wdmp_last_ctrl);
+                                     (unsigned int)s_wdmp_last_ctrl,
+                                     (unsigned int)s_wdmp_rx_count,
+                                     (unsigned int)s_wdmp_rx_first[0],
+                                     (unsigned int)s_wdmp_rx_first[1],
+                                     (unsigned int)s_wdmp_rx_first[2],
+                                     (unsigned int)s_wdmp_rx_first[3],
+                                     (unsigned int)s_wdmp_rx_last);
                     }
                 } else {
                     wm_log_info("Unknown or too long command. Available: dump");
