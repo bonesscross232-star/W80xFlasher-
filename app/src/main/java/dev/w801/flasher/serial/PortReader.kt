@@ -9,7 +9,10 @@ import com.hoho.android.usbserial.driver.UsbSerialPort
  *
  * Используется движком прошивки, пока фоновый поток чтения монитора приостановлен.
  */
-class PortReader(private val port: UsbSerialPort) {
+class PortReader(
+    private val port: UsbSerialPort,
+    private val onRead: ((ByteArray, Int) -> Unit)? = null
+) {
 
     private val buf = ByteArray(4096)
     private var pos = 0
@@ -25,6 +28,7 @@ class PortReader(private val port: UsbSerialPort) {
             pos = 0
             len = port.read(buf, timeoutMs)
             if (len <= 0) return -1
+            onRead?.invoke(buf.copyOf(len), len)
         }
         return buf[pos++].toInt() and 0xFF
     }
