@@ -78,7 +78,7 @@ class DumpEngine(
         private const val WAIT_BEGIN_POLL_MS = 500
         private const val BYTE_TIMEOUT_MS = 10_000        // за один байт внутри кадра
         private const val NAK_BUDGET = 3                  // повреждённых кадров подряд до отказа
-        private const val TAIL_READ_MS = 300L             // вычитать лог прошивки после END
+        private const val TAIL_READ_MS = 3000L             // вычитать лог прошивки после END
     }
 
     private var reader: PortReader? = null
