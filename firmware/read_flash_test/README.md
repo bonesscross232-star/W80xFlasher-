@@ -93,6 +93,35 @@ frame format.
 
 The dump itself never calls erase or write on the flash.
 
+### USB bridging note (CH34x adapters, short-packet requirement)
+
+The W801/W806 kits carry a CH34x USB-UART bridge whose bulk endpoints have a
+maximum packet size of 32 bytes. The bridge uploads UART data to the USB
+host in packets of up to 32 bytes, and **a transmission whose length is an
+exact multiple of 32 bytes is uploaded as full packets only, without a
+final short packet**. A pending synchronous bulk read on the Android side
+completes only on a short packet (or on reaching the requested length), and
+the bytes already received are discarded when the read times out. A burst
+of exactly N x 32 bytes is therefore silently lost.
+
+BEGIN and END frames are exactly 32 bytes (24-byte header + 8-byte payload)
+and were lost this way — 110 consecutive BEGIN retransmissions were never
+delivered, while the 24-byte ABORT frame (a short packet) always arrived.
+DATA frames (24 + 4096 = 4120 bytes) end with a 24-byte short packet and
+are unaffected.
+
+To make every frame deliverable, the firmware appends one filler byte
+(0x00) after any frame whose total length is a multiple of 32 bytes, so
+each transmission ends with a short packet. The filler is **outside** the
+WDMP frame; receivers must treat it as noise and skip it. The Android app's
+frame scanner already does this.
+
+A related consequence: long text bursts from the firmware (for example the
+WDMP diagnostic trace printed after a transfer) consist mostly of full
+32-byte packets and are only partially delivered — typically only the final
+short packet plus whatever followed it. This is a limitation of the
+synchronous bulk-read API, not of the protocol.
+
 ## WDMP diagnostics
 
 During a WDMP operation, the Android app logs:
@@ -111,7 +140,9 @@ frame type/sequence, UART write result versus expected length, TX FIFO
 completion, the post-transmission settle delay, each received byte,
 ACK/NAK/CAN result, and control-byte timeout. The trace buffer is a bounded
 ring: when it overflows, the most recent events are kept and the number of
-dropped events is reported.
+dropped events is reported. Note that the trace text itself crosses the USB
+bridge as a long burst and is subject to the partial-delivery limitation
+described in the USB bridging note above.
 
 A successful return from the Android USB write call or firmware UART write
 call confirms only that the respective driver call completed; it does not
