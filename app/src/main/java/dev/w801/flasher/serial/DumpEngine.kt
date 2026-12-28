@@ -367,6 +367,17 @@ class DumpEngine(
         // addr(8..11) len(12..13) hdr_crc16(14..15) payload_crc32(16..19)
         val actualHeaderCrc = crc16(crcInput)
         val expectedHeaderCrc = le16(rem, 14)
+
+        // Диагностика: точная последовательность всех 24 байт заголовка до проверки CRC.
+        val rawHeader = ByteArray(HDR_SIZE)
+        System.arraycopy(MAGIC, 0, rawHeader, 0, MAGIC.size)
+        System.arraycopy(rem, 0, rawHeader, MAGIC.size, rem.size)
+        val headerHex = rawHeader.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+        log("WDMP raw header [24]: $headerHex")
+        log("WDMP raw header CRC bytes: %02X %02X; computed=0x%04X".format(
+            rem[14].toInt() and 0xFF, rem[15].toInt() and 0xFF, actualHeaderCrc
+        ))
+
         if (actualHeaderCrc != expectedHeaderCrc) {
             log("WDMP: CRC16 заголовка НЕ совпала: вычислено=0x%04X, принято=0x%04X"
                 .format(actualHeaderCrc, expectedHeaderCrc))
