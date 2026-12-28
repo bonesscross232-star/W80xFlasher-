@@ -127,3 +127,11 @@ safe to flash onto W801 or W806.
 4. После успешной сборки скачайте artifact `read_flash_test-...`. Внутри находится `.fls` и `build-info.txt` с размером, SHA-256 и версиями исходников.
 
 Сборка использует официальный WM IoT SDK `v2.4-rc`, C-SKY toolchain и CMake 3.25.1. Workflow только компилирует и проверяет результат: он не подключается к плате и не выполняет прошивку, стирание или запись Flash.
+
+## Reference binary
+
+A manually uploaded W801 build is kept separately from the project sources:
+
+- `prebuilt/W801/w80x_read_flash_test_W801.fls` — reference FLS image for W801.
+- This file was built outside the GitHub Actions workflow. It is retained as a reference/test artifact; GitHub Actions produces its own versioned build artifact.
+- The binary is stored unchanged. Its presence here does not mean that the WDMP dump handshake has passed hardware validation.
