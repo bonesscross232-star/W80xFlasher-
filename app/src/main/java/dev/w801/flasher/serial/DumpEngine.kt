@@ -48,7 +48,10 @@ class DumpEngine(
         val speedBps: Long = 0
     )
 
-    class DumpException(message: String) : Exception(message)
+    open class DumpException(message: String) : Exception(message)
+
+    /** ABORT уже получен: прошивка завершает обмен сама, CAN отправлять не нужно. */
+    private class FirmwareAbortException(message: String) : DumpException(message)
 
     data class DumpResult(val totalBytes: Long, val totalCrc32: Long)
 
@@ -220,7 +223,11 @@ class DumpEngine(
                         return DumpResult(totalEnd, totalCrc)
                     }
 
-                    TYPE_ABORT -> throw DumpException("Прошивка прервала передачу (ABORT)")
+                    TYPE_ABORT -> {
+                        log("WDMP ABORT получен во время передачи; считываю завершающий лог прошивки")
+                        drainFirmwareTail(rd)
+                        throw FirmwareAbortException("Прошивка прервала передачу (ABORT)")
+                    }
 
                     else -> throw DumpException("Неожиданный тип кадра 0x%02X".format(frame.type))
                 }
@@ -231,7 +238,9 @@ class DumpEngine(
             onProgress(DumpProgress(Phase.CANCELED, "Приём отменён"))
             throw e
         } catch (e: DumpException) {
-            bestEffortCancel()
+            // После принятого ABORT плата уже завершает обмен и выдаёт
+            // диагностическую строку. Не посылаем CAN поверх этого лога.
+            if (e !is FirmwareAbortException) bestEffortCancel()
             closeAndDelete(output, deleteOutput)
             onProgress(DumpProgress(Phase.FAILED, e.message ?: "Ошибка приёма"))
             throw e
@@ -317,7 +326,9 @@ class DumpEngine(
             log("WDMP: вместо BEGIN получен кадр type=0x%02X seq=%d addr=%d payload=%d"
                 .format(frame.type, frame.seq, frame.addr, frame.payload.size))
             if (frame.type == TYPE_ABORT) {
-                log("WDMP ABORT: плата прервала передачу до принятия BEGIN")
+                log("WDMP ABORT: плата прервала передачу до BEGIN; считываю диагностику")
+                drainFirmwareTail(rd)
+                throw FirmwareAbortException("Плата прервала передачу до BEGIN (ABORT)")
             }
             throw DumpException("Вместо BEGIN получен кадр типа 0x%02X".format(frame.type))
         }
