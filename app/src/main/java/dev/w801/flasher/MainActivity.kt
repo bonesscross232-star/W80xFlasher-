@@ -30,6 +30,10 @@ import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
+    companion object {
+        private const val STATE_SELECTED_TAB = "selected_tab"
+    }
+
     private lateinit var binding: ActivityMainBinding
     private val model: AppViewModel by viewModels()
 
@@ -62,6 +66,12 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         setupNavigation()
+        // Activity is recreated on orientation changes. Restore the selected
+        // tab explicitly; the included screen visibility is not reliably tied
+        // to BottomNavigationView's restored selection.
+        val selectedTab = savedInstanceState?.getInt(STATE_SELECTED_TAB, R.id.nav_flash)
+            ?: R.id.nav_flash
+        binding.bottomNav.selectedItemId = selectedTab
         setupConnectionCard()
         setupFlashCard()
         setupMonitorCard()
@@ -82,6 +92,17 @@ class MainActivity : AppCompatActivity() {
         model.refreshDevices()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putInt(STATE_SELECTED_TAB, binding.bottomNav.selectedItemId)
+        super.onSaveInstanceState(outState)
+    }
+
+    override fun onRestoreInstanceState(savedInstanceState: Bundle) {
+        super.onRestoreInstanceState(savedInstanceState)
+        // Restore the screen after Android restores the view hierarchy.
+        showScreen(binding.bottomNav.selectedItemId)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         try {
@@ -94,17 +115,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupNavigation() {
         binding.bottomNav.setOnItemSelectedListener { item ->
-            when (item.itemId) {
-                R.id.nav_flash -> {
-                    binding.screenFlash.root.isVisible = true
-                    binding.screenMonitor.root.isVisible = false
-                }
-                R.id.nav_monitor -> {
-                    binding.screenFlash.root.isVisible = false
-                    binding.screenMonitor.root.isVisible = true
-                }
-            }
+            showScreen(item.itemId)
             true
+        }
+    }
+
+    private fun showScreen(itemId: Int) {
+        when (itemId) {
+            R.id.nav_flash -> {
+                binding.screenFlash.root.isVisible = true
+                binding.screenMonitor.root.isVisible = false
+            }
+            R.id.nav_monitor -> {
+                binding.screenFlash.root.isVisible = false
+                binding.screenMonitor.root.isVisible = true
+            }
         }
     }
 
