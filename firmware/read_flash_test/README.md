@@ -114,3 +114,16 @@ python3 $WM_IOT_SDK_PATH/tools/wm/wm.py build
 The exact chip target and toolchain must match the SDK revision and the
 physical W801/W806 board. Do not assume a W800 build artifact is automatically
 safe to flash onto W801 or W806.
+## Сборка через GitHub Actions
+
+Для отдельной сборки прошивки используется workflow **Build Firmware** (`.github/workflows/build-firmware.yml`). Он не запускает сборку Android APK.
+
+1. Откройте вкладку **Actions** репозитория.
+2. Выберите **Build Firmware** и нажмите **Run workflow**.
+3. Выберите SoC:
+   - `w800` — плата W801;
+   - `w806` — плата W806;
+   - `w801s` — плата W801S.
+4. После успешной сборки скачайте artifact `read_flash_test-...`. Внутри находится `.fls` и `build-info.txt` с размером, SHA-256 и версиями исходников.
+
+Сборка использует официальный WM IoT SDK `v2.4-rc`, C-SKY toolchain и CMake 3.25.1. Workflow только компилирует и проверяет результат: он не подключается к плате и не выполняет прошивку, стирание или запись Flash.
