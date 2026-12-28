@@ -100,7 +100,10 @@ class DumpEngine(
             val rd = reader!!
 
             // Прошивка после загрузочного теста ждёт команду dump
-            conn.write(TRIGGER_CMD.toByteArray(Charsets.US_ASCII))
+            val trigger = TRIGGER_CMD.toByteArray(Charsets.US_ASCII)
+            log("WDMP TX COMMAND: ${trigger.size} bytes HEX=" + trigger.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) })
+            conn.write(trigger)
+            log("WDMP TX COMMAND: SerialConnection.write завершён")
             onProgress(DumpProgress(Phase.WAIT_BEGIN, "Ожидание начала передачи…"))
             log("Отправлен триггер dump; жду BEGIN-кадр (до ${WAIT_BEGIN_TOTAL_MS / 1000} с — прошивка может ещё быть в загрузочном тесте)")
 
@@ -264,7 +267,12 @@ class DumpEngine(
     private fun begin() {
         val p = conn.port ?: throw DumpException("Порт не подключён")
         conn.pauseReader()
-        reader = PortReader(p)
+        reader = PortReader(p) { bytes, count ->
+            val shown = minOf(count, 48)
+            val hex = bytes.take(shown).joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+            val suffix = if (count > shown) " ... (+${count - shown} bytes)" else ""
+            log("WDMP USB RX: $count bytes HEX=$hex$suffix")
+        }
     }
 
     private fun finish() {
@@ -473,9 +481,10 @@ class DumpEngine(
             else -> "control 0x%02X".format(byte)
         }
         try {
-            log("WDMP CTRL TX: отправка $name (0x%02X), 1 байт".format(byte))
+            log("WDMP USB TX: подготовлен $name, HEX=%02X".format(byte))
+            log("WDMP CTRL TX: вызов SerialConnection.write для $name (0x%02X)".format(byte))
             conn.write(byteArrayOf(byte.toByte()), 200)
-            log("WDMP CTRL TX: write завершён для $name (0x%02X)".format(byte))
+            log("WDMP CTRL TX: SerialConnection.write вернулся без исключения для $name (0x%02X)".format(byte))
         } catch (e: Exception) {
             log("WDMP CTRL TX ERROR: $name (0x%02X): ${e.message}".format(byte))
             throw DumpException("Не удалось отправить $name в плату: ${e.message}")
