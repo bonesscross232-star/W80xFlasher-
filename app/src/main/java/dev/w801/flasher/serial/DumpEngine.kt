@@ -71,7 +71,7 @@ class DumpEngine(
         private const val MAX_PAYLOAD = 4096
         private const val BEGIN_PAYLOAD = 8
         private const val END_PAYLOAD = 8
-        private const val TRIGGER_CMD = "dump\r\n"
+        private const val TRIGGER_CMD = "dump\r"
 
         // ---- таймауты ----
         private const val WAIT_BEGIN_TOTAL_MS = 90_000L   // прошивка может быть ещё в загрузочном тесте
@@ -473,8 +473,9 @@ class DumpEngine(
             else -> "control 0x%02X".format(byte)
         }
         try {
+            log("WDMP CTRL TX: отправка $name (0x%02X), 1 байт".format(byte))
             conn.write(byteArrayOf(byte.toByte()), 200)
-            log("WDMP CTRL TX: $name (0x%02X)".format(byte))
+            log("WDMP CTRL TX: write завершён для $name (0x%02X)".format(byte))
         } catch (e: Exception) {
             log("WDMP CTRL TX ERROR: $name (0x%02X): ${e.message}".format(byte))
             throw DumpException("Не удалось отправить $name в плату: ${e.message}")
