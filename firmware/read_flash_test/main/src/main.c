@@ -162,15 +162,39 @@ static int wdmp_wait_ctrl(void)
  * @return 0 = ACKed, -1 = driver error, -2 = receiver sent CAN,
  *         -3 = no ACK after WDMP_SEND_RETRIES attempts (ABORT sent).
  */
+static const char *wdmp_ctrl_name(int ctl)
+{
+    switch (ctl) {
+    case WDMP_CTRL_ACK:
+        return "ACK";
+    case WDMP_CTRL_NAK:
+        return "NAK";
+    case WDMP_CTRL_CAN:
+        return "CAN";
+    default:
+        return "TIMEOUT";
+    }
+}
+
 static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
                                  const uint8_t *payload, uint16_t payload_len)
 {
     for (uint32_t attempt = 0U; attempt < WDMP_SEND_RETRIES; ++attempt) {
         if (wdmp_send_frame(type, seq, addr, payload, payload_len) != 0) {
+            wm_log_error("WDMP TX failed: type=0x%02X seq=%u attempt=%u",
+                         (unsigned int)type, (unsigned int)seq,
+                         (unsigned int)(attempt + 1U));
             return -1;
         }
 
         int ctl = wdmp_wait_ctrl();
+
+        /* Text diagnostics are emitted only between binary WDMP frames.
+         * The Android receiver scans for the WDMP magic and skips this text. */
+        wm_log_info("WDMP wait: type=0x%02X seq=%u attempt=%u result=%s (0x%02X)",
+                    (unsigned int)type, (unsigned int)seq,
+                    (unsigned int)(attempt + 1U), wdmp_ctrl_name(ctl),
+                    (unsigned int)ctl);
 
         if (ctl == WDMP_CTRL_ACK) {
             return 0;
@@ -180,6 +204,10 @@ static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
         }
         /* NAK or timeout: resend the same frame */
     }
+
+    wm_log_error("WDMP giving up: type=0x%02X seq=%u after %u attempts; sending ABORT",
+                 (unsigned int)type, (unsigned int)seq,
+                 (unsigned int)WDMP_SEND_RETRIES);
 
     /* give up: tell the receiver we stop, best effort */
     (void)wdmp_send_frame(WDMP_TYPE_ABORT, seq, addr, NULL, 0U);
