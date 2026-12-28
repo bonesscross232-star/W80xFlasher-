@@ -303,6 +303,13 @@ class DumpEngine(
                 if (block <= 0 || block > MAX_PAYLOAD || block.toLong() > total) {
                     throw DumpException("Недопустимый размер блока: $block")
                 }
+
+                // BEGIN is a stop-and-wait frame too. The firmware does not
+                // send DATA until it receives this ACK; without it both sides
+                // wait until the firmware retries and eventually sends ABORT.
+                sendCtrl(CTRL_ACK)
+                log("BEGIN подтверждён (ACK): $total байт, блок $block")
+
                 return Pair(total, block)
             }
             // После команды dump первым кадром обязан быть BEGIN.
