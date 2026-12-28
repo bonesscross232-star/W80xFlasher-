@@ -65,7 +65,109 @@ static uint32_t s_wdmp_expected_write = 0U;
 static uint32_t s_wdmp_rx_count = 0U;
 static uint8_t s_wdmp_rx_first[4] = { 0U, 0U, 0U, 0U };
 static uint8_t s_wdmp_rx_first_count = 0U;
+
 static uint8_t s_wdmp_rx_last = 0U;
+
+/*
+ * WDMP diagnostic trace. Events are buffered in RAM and printed only after
+ * the binary exchange has stopped, so text can never corrupt UART0 frames.
+ */
+#define WDMP_TRACE_CAP 96U
+enum {
+    WDMP_TRACE_COMMAND = 1U,
+    WDMP_TRACE_ATTEMPT = 2U,
+    WDMP_TRACE_FRAME_TX = 3U,
+    WDMP_TRACE_WAIT_CTRL = 4U,
+    WDMP_TRACE_RX_BYTE = 5U,
+    WDMP_TRACE_CTRL_RESULT = 6U
+};
+typedef struct {
+    uint32_t tick;
+    uint8_t event;
+    uint8_t type;
+    uint16_t reserved;
+    uint32_t seq;
+    int32_t value;
+    uint32_t extra;
+} wdmp_trace_entry_t;
+static wdmp_trace_entry_t s_wdmp_trace[WDMP_TRACE_CAP];
+static uint32_t s_wdmp_trace_count = 0U;
+static uint32_t s_wdmp_trace_dropped = 0U;
+
+static void wdmp_trace_reset(void)
+{
+    s_wdmp_trace_count = 0U;
+    s_wdmp_trace_dropped = 0U;
+}
+
+static void wdmp_trace(uint8_t event, uint8_t type, uint32_t seq,
+                       int32_t value, uint32_t extra)
+{
+    if (s_wdmp_trace_count >= WDMP_TRACE_CAP) {
+        s_wdmp_trace_dropped++;
+        return;
+    }
+    wdmp_trace_entry_t *e = &s_wdmp_trace[s_wdmp_trace_count++];
+    e->tick = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
+    e->event = event;
+    e->type = type;
+    e->reserved = 0U;
+    e->seq = seq;
+    e->value = value;
+    e->extra = extra;
+}
+
+static void wdmp_trace_dump(void)
+{
+    wm_log_info("WDMP_TRACE_BEGIN entries=%u dropped=%u",
+                (unsigned int)s_wdmp_trace_count,
+                (unsigned int)s_wdmp_trace_dropped);
+    for (uint32_t i = 0U; i < s_wdmp_trace_count; ++i) {
+        const wdmp_trace_entry_t *e = &s_wdmp_trace[i];
+        switch (e->event) {
+        case WDMP_TRACE_COMMAND:
+            wm_log_info("WDMP_TRACE[%u] t=%u COMMAND accepted",
+                        (unsigned int)i, (unsigned int)e->tick);
+            break;
+        case WDMP_TRACE_ATTEMPT:
+            wm_log_info("WDMP_TRACE[%u] t=%u ATTEMPT type=0x%02X seq=%u attempt=%d",
+                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)e->type, (unsigned int)e->seq,
+                        (int)e->value);
+            break;
+        case WDMP_TRACE_FRAME_TX:
+            wm_log_info("WDMP_TRACE[%u] t=%u UART_TX type=0x%02X seq=%u write=%d expected=%u",
+                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)e->type, (unsigned int)e->seq,
+                        (int)e->value, (unsigned int)e->extra);
+            break;
+        case WDMP_TRACE_WAIT_CTRL:
+            wm_log_info("WDMP_TRACE[%u] t=%u WAIT_CTRL type=0x%02X seq=%u timeout_ms=%u",
+                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)e->type, (unsigned int)e->seq,
+                        (unsigned int)e->extra);
+            break;
+        case WDMP_TRACE_RX_BYTE:
+            wm_log_info("WDMP_TRACE[%u] t=%u UART_RX type=0x%02X seq=%u byte=0x%02X rx_count=%u",
+                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)e->type, (unsigned int)e->seq,
+                        (unsigned int)e->value, (unsigned int)e->extra);
+            break;
+        case WDMP_TRACE_CTRL_RESULT:
+            wm_log_info("WDMP_TRACE[%u] t=%u CTRL_RESULT type=0x%02X seq=%u ctrl=0x%02X",
+                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)e->type, (unsigned int)e->seq,
+                        (unsigned int)e->value);
+            break;
+        default:
+            wm_log_info("WDMP_TRACE[%u] t=%u UNKNOWN event=%u",
+                        (unsigned int)i, (unsigned int)e->tick,
+                        (unsigned int)e->event);
+            break;
+        }
+    }
+    wm_log_info("WDMP_TRACE_END");
+}
 
 static uint32_t crc32_update(uint32_t crc, const uint8_t *data,
                              uint32_t length)
@@ -141,6 +243,7 @@ static int wdmp_send_frame(uint8_t type, uint32_t seq, uint32_t addr,
     uint32_t frame_length = (uint32_t)WDMP_HDR_SIZE + payload_len;
     int written = wm_drv_uart_write(s_uart0, s_frame, frame_length);
     s_wdmp_tx_write_result = written;
+    wdmp_trace(WDMP_TRACE_FRAME_TX, type, seq, written, frame_length);
     return (written == (int)frame_length) ? 0 : -1;
 }
 
@@ -153,6 +256,8 @@ static int wdmp_wait_ctrl(void)
 {
     uint8_t ch = 0U;
     TickType_t started = xTaskGetTickCount();
+    wdmp_trace(WDMP_TRACE_WAIT_CTRL, s_wdmp_last_type, s_wdmp_last_seq,
+               0, WDMP_CTRL_TIMEOUT_MS);
 
     for (;;) {
         int len = wm_drv_uart_read(s_uart0, &ch, 1U, 100U);
@@ -165,15 +270,21 @@ static int wdmp_wait_ctrl(void)
                 s_wdmp_rx_first[s_wdmp_rx_first_count++] = ch;
             }
             s_wdmp_rx_last = ch;
+            wdmp_trace(WDMP_TRACE_RX_BYTE, s_wdmp_last_type,
+                       s_wdmp_last_seq, (int32_t)ch, s_wdmp_rx_count);
 
             if (ch == WDMP_CTRL_ACK || ch == WDMP_CTRL_NAK ||
                 ch == WDMP_CTRL_CAN) {
+                wdmp_trace(WDMP_TRACE_CTRL_RESULT, s_wdmp_last_type,
+                           s_wdmp_last_seq, (int32_t)ch, 0U);
                 return (int)ch;
             }
         }
 
         if ((xTaskGetTickCount() - started) * portTICK_PERIOD_MS >=
             (TickType_t)WDMP_CTRL_TIMEOUT_MS) {
+            wdmp_trace(WDMP_TRACE_CTRL_RESULT, s_wdmp_last_type,
+                       s_wdmp_last_seq, 0, WDMP_CTRL_TIMEOUT_MS);
             return 0; /* timeout */
         }
         /* noise byte or no data: keep waiting */
@@ -209,6 +320,8 @@ static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
 
     for (uint32_t attempt = 0U; attempt < WDMP_SEND_RETRIES; ++attempt) {
         s_wdmp_attempts = attempt + 1U;
+        wdmp_trace(WDMP_TRACE_ATTEMPT, type, seq,
+                   (int32_t)s_wdmp_attempts, 0U);
         int tx_status = wdmp_send_frame(type, seq, addr, payload, payload_len);
         s_wdmp_last_write_result = s_wdmp_tx_write_result;
         s_wdmp_expected_write = (uint32_t)WDMP_HDR_SIZE + payload_len;
@@ -338,7 +451,11 @@ static void command_loop(wm_device_t *flash, const wm_drv_flash_info_t *info)
                 line[pos] = '\0';
 
                 if (!line_overflow && command_is_dump(line, pos)) {
+                    wdmp_trace_reset();
+                    wdmp_trace(WDMP_TRACE_COMMAND, 0U, 0U, 0, 0U);
                     int ret = wdmp_do_dump(flash, info);
+                    /* All trace output is delayed until binary UART traffic has stopped. */
+                    wdmp_trace_dump();
                     if (ret == -2) {
                         wm_log_info("WDMP canceled by receiver: type=0x%02X seq=%u attempts=%u write=%d/%u last_ctrl=0x%02X",
                                     (unsigned int)s_wdmp_last_type,
