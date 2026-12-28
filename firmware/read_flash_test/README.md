@@ -73,9 +73,18 @@ The receiver (Android app) acknowledges every frame with a single byte:
 - `0x15` NAK — frame rejected (CRC mismatch); resend the same frame;
 - `0x18` CAN — abort the transfer.
 
-The firmware sends a frame, then waits up to 5 s for a control byte. Noise
-bytes are ignored. On NAK or timeout it resends the same frame, at most
-3 attempts per frame, then sends an ABORT frame and stops.
+The firmware sends a frame, then waits for a control byte. Noise bytes are
+ignored. On NAK or timeout it resends the same frame, then sends an ABORT
+frame and stops.
+
+- DATA/END frames: at most 3 attempts, up to 5 s per attempt.
+- BEGIN is special: the receiver cannot start the transfer until it gets
+  BEGIN, so the firmware keeps retransmitting it for about 83 s (a short
+  settle delay after each transmission, then up to 500 ms for the ACK)
+  before it sends ABORT. The receiver acknowledges the first BEGIN it
+  receives; duplicate BEGIN frames that arrive after the handshake are
+  ignored without a second ACK (a second ACK would otherwise be mistaken
+  for the acknowledgement of the first DATA frame).
 
 Because every DATA frame carries its absolute flash `addr` and its own CRC32,
 the protocol detects gaps, duplicates and corruption; the absolute addressing
@@ -92,12 +101,17 @@ During a WDMP operation, the Android app logs:
 - each ACK/NAK/CAN control byte before and after the serial write call;
 - frame parsing, sequence, address, payload length, and CRC validation.
 
+Every app log line is prefixed with the elapsed time in milliseconds, so the
+app log can be aligned with the `t=…` timestamps of the firmware trace.
+
 The firmware buffers handshake events in RAM while binary transfer is active.
 It prints the trace only after the binary exchange stops, so diagnostic text
 cannot be inserted into a WDMP frame. The trace includes command acceptance,
-frame type/sequence, UART write result versus expected length, each received
-byte, ACK/NAK/CAN result, and control-byte timeout. The trace has a bounded
-buffer; any overflow is reported as a dropped-event count.
+frame type/sequence, UART write result versus expected length, TX FIFO
+completion, the post-transmission settle delay, each received byte,
+ACK/NAK/CAN result, and control-byte timeout. The trace buffer is a bounded
+ring: when it overflows, the most recent events are kept and the number of
+dropped events is reported.
 
 A successful return from the Android USB write call or firmware UART write
 call confirms only that the respective driver call completed; it does not
