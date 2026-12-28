@@ -7,3 +7,17 @@ build/
 captures/
 .externalNativeBuild/
 .cxx/
+
+# Signing keys and certificates (never commit private signing material)
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+
+# Local credentials and environment files
+.env
+.env.*
+!.env.example
+secrets.properties
