@@ -51,9 +51,7 @@
  * inside the app's 90 s BEGIN-wait window.
  *
  * WDMP_BEGIN_TX_SETTLE_MS is a diagnostic: it gives the BEGIN frame time to
- * leave the UART before the ACK polling loop starts. If the polling loop is
- * what prevents the frame from reaching the wire, this delay fixes the
- * handshake; if the frame is lost elsewhere, the behaviour does not change.
+ * leave the UART before the ACK polling loop starts.
  */
 #define WDMP_BEGIN_RETRIES             110U
 #define WDMP_BEGIN_CTRL_TIMEOUT_MS     500U
@@ -64,7 +62,12 @@
 #define WDMP_DUMP_DONE_DELAY_MS 50  /* let the app resume its text reader    */
 
 static uint8_t s_read_buffer[READ_BLOCK_SIZE];
-static uint8_t s_frame[WDMP_HDR_SIZE + READ_BLOCK_SIZE];
+/*
+ * One byte beyond the largest frame: a WDMP frame whose total length is a
+ * multiple of 32 bytes gets a 0x00 USB short-packet filler appended
+ * (see wdmp_wire_length).
+ */
+static uint8_t s_frame[WDMP_HDR_SIZE + READ_BLOCK_SIZE + 1U];
 
 static wm_device_t *s_uart0;
 
@@ -282,6 +285,34 @@ static void put_le32(uint8_t *dst, uint32_t value)
 }
 
 /*
+ * Length of the actual UART transmission for a WDMP frame, including the
+ * USB short-packet filler when needed.
+ *
+ * The CH34x USB-UART bridge on the W801/W806 kits uploads UART data to the
+ * USB host in packets of up to 32 bytes (its bulk endpoint size). A
+ * transmission whose length is an exact multiple of 32 bytes is uploaded as
+ * full packets only, without a final short packet; the pending synchronous
+ * bulk read on the Android side then never completes (a USB bulk transfer
+ * finishes on a short packet or on reaching the requested length) and the
+ * already received bytes are discarded when the read times out. Frames
+ * hitting the 32-byte boundary (BEGIN and END are exactly 32 bytes)
+ * therefore never reached the app, while shorter frames (ABORT, 24 bytes)
+ * were always delivered. Appending one 0x00 byte after any such frame
+ * guarantees a short final packet and immediate delivery. The filler is
+ * outside the WDMP frame; the app's noise scanner skips it.
+ */
+static uint32_t wdmp_wire_length(uint16_t payload_len)
+{
+    uint32_t length = (uint32_t)WDMP_HDR_SIZE + payload_len;
+
+    if ((length % 32U) == 0U) {
+        length += 1U;
+    }
+
+    return length;
+}
+
+/*
  * Send one WDMP frame (header + payload) to UART0.
  * @return 0 on success, -1 on driver error.
  */
@@ -309,10 +340,15 @@ static int wdmp_send_frame(uint8_t type, uint32_t seq, uint32_t addr,
     }
 
     uint32_t frame_length = (uint32_t)WDMP_HDR_SIZE + payload_len;
+    uint32_t wire_length = wdmp_wire_length(payload_len);
+    if (wire_length > frame_length) {
+        s_frame[frame_length] = 0x00U;  /* USB short-packet filler */
+    }
+
     uint32_t tx_done_before = s_wdmp_tx_done_bytes;
-    int written = wm_drv_uart_write(s_uart0, s_frame, frame_length);
+    int written = wm_drv_uart_write(s_uart0, s_frame, wire_length);
     s_wdmp_tx_write_result = written;
-    wdmp_trace(WDMP_TRACE_FRAME_TX, type, seq, written, frame_length);
+    wdmp_trace(WDMP_TRACE_FRAME_TX, type, seq, written, wire_length);
 
     /*
      * The SDK TX_DONE event means bytes were handed to the hardware FIFO,
@@ -321,14 +357,14 @@ static int wdmp_send_frame(uint8_t type, uint32_t seq, uint32_t addr,
      * guard after the callback. This is diagnostic only; it is not presented
      * as electrical proof of the TX waveform.
      */
-    if (written == (int)frame_length &&
+    if (written == (int)wire_length &&
         (type == WDMP_TYPE_BEGIN || type == WDMP_TYPE_ABORT) &&
         s_wdmp_tx_callback_registered) {
         TickType_t started = xTaskGetTickCount();
         uint32_t done_bytes;
         do {
             done_bytes = (uint32_t)(s_wdmp_tx_done_bytes - tx_done_before);
-            if (done_bytes >= frame_length) {
+            if (done_bytes >= wire_length) {
                 break;
             }
             vTaskDelay(pdMS_TO_TICKS(1U));
@@ -336,22 +372,22 @@ static int wdmp_send_frame(uint8_t type, uint32_t seq, uint32_t addr,
 
         done_bytes = (uint32_t)(s_wdmp_tx_done_bytes - tx_done_before);
         wdmp_trace(WDMP_TRACE_TX_CALLBACK, type, seq,
-                   (int32_t)done_bytes, frame_length);
+                   (int32_t)done_bytes, wire_length);
 
-        if (done_bytes >= frame_length) {
+        if (done_bytes >= wire_length) {
             uint32_t baudrate = 115200U;
             (void)wm_drv_uart_get_baudrate(s_uart0, &baudrate);
             if (baudrate == 0U) {
                 baudrate = 115200U;
             }
             uint32_t guard_ms =
-                ((frame_length * 10U * 1000U) + baudrate - 1U) / baudrate + 2U;
+                ((wire_length * 10U * 1000U) + baudrate - 1U) / baudrate + 2U;
             wdmp_trace(WDMP_TRACE_TX_GUARD, type, seq, 0, guard_ms);
             vTaskDelay(pdMS_TO_TICKS(guard_ms));
         }
     }
 
-    return (written == (int)frame_length) ? 0 : -1;
+    return (written == (int)wire_length) ? 0 : -1;
 }
 
 /*
@@ -432,7 +468,7 @@ static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
                    (int32_t)s_wdmp_attempts, 0U);
         int tx_status = wdmp_send_frame(type, seq, addr, payload, payload_len);
         s_wdmp_last_write_result = s_wdmp_tx_write_result;
-        s_wdmp_expected_write = (uint32_t)WDMP_HDR_SIZE + payload_len;
+        s_wdmp_expected_write = wdmp_wire_length(payload_len);
         if (tx_status != 0) {
             return -1;
         }
