@@ -24,7 +24,6 @@
 #include "wm_error.h"
 #include "wm_drv_flash.h"
 #include "wm_drv_uart.h"
-#include "wm_drv_gpio.h"
 
 #define LOG_TAG "read_flash_test"
 #include "wm_log.h"
@@ -54,98 +53,6 @@ static uint8_t s_read_buffer[READ_BLOCK_SIZE];
 static uint8_t s_frame[WDMP_HDR_SIZE + READ_BLOCK_SIZE];
 
 static wm_device_t *s_uart0;
-
-/* W801 kit LED1 is connected to PB5 (GPIO 21), active high. */
-#define STATUS_LED_PIN WM_GPIO_NUM_21
-
-enum {
-    LED_MODE_IDLE = 0,
-    LED_MODE_FLASH_READ,
-    LED_MODE_WDMP_TX,
-    LED_MODE_WDMP_WAIT,
-    LED_MODE_ERROR
-};
-
-static volatile uint8_t s_led_mode = LED_MODE_IDLE;
-static uint8_t s_wdmp_last_type;
-static uint32_t s_wdmp_last_seq;
-static uint32_t s_wdmp_last_attempt;
-static int s_wdmp_last_control;
-static int s_wdmp_tx_failed;
-
-static void status_led_task(void *arg)
-{
-    (void)arg;
-
-    for (;;) {
-        uint32_t period_ms;
-        uint32_t phase_ms;
-        uint32_t now_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
-        uint8_t mode = s_led_mode;
-        int led_on = 0;
-
-        switch (mode) {
-        case LED_MODE_FLASH_READ:
-            period_ms = 200U;
-            phase_ms = now_ms % period_ms;
-            led_on = (phase_ms < 80U);
-            break;
-        case LED_MODE_WDMP_TX:
-            period_ms = 400U;
-            phase_ms = now_ms % period_ms;
-            led_on = (phase_ms < 60U);
-            break;
-        case LED_MODE_WDMP_WAIT:
-            period_ms = 600U;
-            phase_ms = now_ms % period_ms;
-            led_on = (phase_ms < 90U ||
-                      (phase_ms >= 180U && phase_ms < 270U));
-            break;
-        case LED_MODE_ERROR:
-            period_ms = 800U;
-            phase_ms = now_ms % period_ms;
-            led_on = (phase_ms < 60U ||
-                      (phase_ms >= 120U && phase_ms < 180U) ||
-                      (phase_ms >= 240U && phase_ms < 300U));
-            break;
-        case LED_MODE_IDLE:
-        default:
-            period_ms = 1000U;
-            phase_ms = now_ms % period_ms;
-            led_on = (phase_ms < 60U);
-            break;
-        }
-
-        if (led_on) {
-            (void)wm_drv_gpio_data_set(STATUS_LED_PIN);
-        } else {
-            (void)wm_drv_gpio_data_reset(STATUS_LED_PIN);
-        }
-
-        vTaskDelay(pdMS_TO_TICKS(20U));
-    }
-}
-
-static int status_led_init(void)
-{
-    if (wm_drv_gpio_init("gpio") == NULL) {
-        return -1;
-    }
-
-    if (wm_drv_gpio_iomux_func_sel(STATUS_LED_PIN, WM_GPIO_IOMUX_FUN5) != WM_ERR_SUCCESS ||
-        wm_drv_gpio_set_dir(STATUS_LED_PIN, WM_GPIO_DIR_OUTPUT) != WM_ERR_SUCCESS ||
-        wm_drv_gpio_data_reset(STATUS_LED_PIN) != WM_ERR_SUCCESS) {
-        return -1;
-    }
-
-    if (xTaskCreate(status_led_task, "status_led", 512, NULL,
-                    tskIDLE_PRIORITY + 1, NULL) != pdPASS) {
-        (void)wm_drv_gpio_data_reset(STATUS_LED_PIN);
-        return -1;
-    }
-
-    return 0;
-}
 
 static uint32_t crc32_update(uint32_t crc, const uint8_t *data,
                              uint32_t length)
@@ -272,22 +179,25 @@ static const char *wdmp_ctrl_name(int ctl)
 static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
                                  const uint8_t *payload, uint16_t payload_len)
 {
-    for (uint32_t attempt = 0U; attempt < WDMP_SEND_RETRIES; ++attempt) {
-        s_wdmp_last_type = type;
-        s_wdmp_last_seq = seq;
-        s_wdmp_last_attempt = attempt + 1U;
-        s_led_mode = LED_MODE_WDMP_TX;
+    int last_ctl = 0;
 
+    for (uint32_t attempt = 0U; attempt < WDMP_SEND_RETRIES; ++attempt) {
         if (wdmp_send_frame(type, seq, addr, payload, payload_len) != 0) {
-            s_wdmp_tx_failed = 1;
-            s_led_mode = LED_MODE_ERROR;
+            wm_log_error("WDMP TX failed: type=0x%02X seq=%u attempt=%u",
+                         (unsigned int)type, (unsigned int)seq,
+                         (unsigned int)(attempt + 1U));
             return -1;
         }
 
-        /* Keep UART0 binary-only until the transfer has ended. */
-        s_led_mode = LED_MODE_WDMP_WAIT;
         int ctl = wdmp_wait_ctrl();
-        s_wdmp_last_control = ctl;
+        last_ctl = ctl;
+
+        /* Text diagnostics are emitted only between binary WDMP frames.
+         * The Android receiver scans for the WDMP magic and skips this text. */
+        wm_log_info("WDMP wait: type=0x%02X seq=%u attempt=%u result=%s (0x%02X)",
+                    (unsigned int)type, (unsigned int)seq,
+                    (unsigned int)(attempt + 1U), wdmp_ctrl_name(ctl),
+                    (unsigned int)ctl);
 
         if (ctl == WDMP_CTRL_ACK) {
             return 0;
@@ -298,10 +208,15 @@ static int wdmp_send_frame_retry(uint8_t type, uint32_t seq, uint32_t addr,
         /* NAK or timeout: resend the same frame */
     }
 
-    s_led_mode = LED_MODE_ERROR;
+    wm_log_error("WDMP giving up: type=0x%02X seq=%u after %u attempts; sending ABORT",
+                 (unsigned int)type, (unsigned int)seq,
+                 (unsigned int)WDMP_SEND_RETRIES);
 
-    /* Save diagnostics in RAM; do not inject text into the binary UART stream. */
+    /* give up: tell the receiver we stop, best effort */
     (void)wdmp_send_frame(WDMP_TYPE_ABORT, seq, addr, NULL, 0U);
+    wm_log_error("WDMP ABORT sent: frame type=0x%02X seq=%u; last control=%s (0x%02X)",
+                 (unsigned int)type, (unsigned int)seq,
+                 wdmp_ctrl_name(last_ctl), (unsigned int)last_ctl);
     return -3;
 }
 
@@ -327,7 +242,6 @@ static int wdmp_do_dump(wm_device_t *flash, const wm_drv_flash_info_t *info)
     ret = wdmp_send_frame_retry(WDMP_TYPE_BEGIN, seq, 0U,
                                 begin_payload, (uint16_t)WDMP_BEGIN_PAYLOAD);
     if (ret != 0) {
-        s_led_mode = LED_MODE_ERROR;
         return (ret == -2) ? -2 : -3;
     }
 
@@ -335,10 +249,8 @@ static int wdmp_do_dump(wm_device_t *flash, const wm_drv_flash_info_t *info)
         uint32_t remaining = total - offset;
         uint32_t chunk = (remaining > block_size) ? block_size : remaining;
 
-        s_led_mode = LED_MODE_FLASH_READ;
         ret = wm_drv_flash_read(flash, offset, s_read_buffer, chunk);
         if (ret != WM_ERR_SUCCESS) {
-            s_led_mode = LED_MODE_ERROR;
             (void)wdmp_send_frame_retry(WDMP_TYPE_ABORT, seq, offset, NULL, 0U);
             return -4;
         }
@@ -349,7 +261,6 @@ static int wdmp_do_dump(wm_device_t *flash, const wm_drv_flash_info_t *info)
         ret = wdmp_send_frame_retry(WDMP_TYPE_DATA, seq, offset,
                                     s_read_buffer, (uint16_t)chunk);
         if (ret != 0) {
-            s_led_mode = LED_MODE_ERROR;
             return (ret == -2) ? -2 : -3;
         }
 
@@ -364,12 +275,10 @@ static int wdmp_do_dump(wm_device_t *flash, const wm_drv_flash_info_t *info)
     ret = wdmp_send_frame_retry(WDMP_TYPE_END, seq, total,
                                 end_payload, (uint16_t)WDMP_END_PAYLOAD);
     if (ret != 0) {
-        s_led_mode = LED_MODE_ERROR;
         return (ret == -2) ? -2 : -3;
     }
 
-    /* Let the app resume its text monitor before logging. */
-    s_led_mode = LED_MODE_IDLE;
+    /* let the app resume its text monitor before logging */
     vTaskDelay(pdMS_TO_TICKS(WDMP_DUMP_DONE_DELAY_MS));
     wm_log_info("WDMP dump complete: %u bytes, total CRC32 0x%08X",
                 (unsigned int)total,
@@ -416,29 +325,11 @@ static void command_loop(wm_device_t *flash, const wm_drv_flash_info_t *info)
                 line[pos] = '\0';
 
                 if (!line_overflow && command_is_dump(line, pos)) {
-                    s_wdmp_last_type = 0U;
-                    s_wdmp_last_seq = 0U;
-                    s_wdmp_last_attempt = 0U;
-                    s_wdmp_last_control = 0;
-                    s_wdmp_tx_failed = 0;
-
                     int ret = wdmp_do_dump(flash, info);
                     if (ret == -2) {
-                        s_led_mode = LED_MODE_ERROR;
                         wm_log_info("Dump canceled by receiver");
                     } else if (ret != 0) {
-                        s_led_mode = LED_MODE_ERROR;
                         wm_log_info("Dump failed (code %d)", ret);
-                    }
-
-                    if (ret != 0) {
-                        wm_log_info("WDMP diag: frame=0x%02X seq=%u attempt=%u ctrl=%s (0x%02X) tx_error=%d",
-                                    (unsigned int)s_wdmp_last_type,
-                                    (unsigned int)s_wdmp_last_seq,
-                                    (unsigned int)s_wdmp_last_attempt,
-                                    wdmp_ctrl_name(s_wdmp_last_control),
-                                    (unsigned int)s_wdmp_last_control,
-                                    s_wdmp_tx_failed);
                     }
                 } else {
                     wm_log_info("Unknown or too long command. Available: dump");
@@ -485,13 +376,6 @@ int main(void)
         wm_log_info("UART0 ready: reusing SDK console device");
     }
 
-    if (status_led_init() == 0) {
-        wm_log_info("Status LED ready: W801 PB5 / GPIO21");
-    } else {
-        wm_log_warn("Status LED unavailable; continuing without visual status");
-    }
-
-    s_led_mode = LED_MODE_FLASH_READ;
     flash = wm_drv_flash_init("iflash");
     if (flash == NULL) {
         wm_log_error("Flash driver initialization failed");
@@ -549,7 +433,6 @@ int main(void)
     wm_log_info("FULL_FLASH_CRC32: 0x%08X",
                 (unsigned int)(crc ^ 0xFFFFFFFFU));
     wm_log_info("FULL_FLASH_READ_OK");
-    s_led_mode = LED_MODE_IDLE;
 
     if (s_uart0 != NULL) {
         command_loop(flash, &info);
