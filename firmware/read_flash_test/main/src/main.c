@@ -47,8 +47,6 @@
 #define WDMP_BEGIN_PAYLOAD    8U
 #define WDMP_END_PAYLOAD      8U
 #define WDMP_UART_NAME        "uart0"
-#define WDMP_UART_RX_BUF     512U
-#define WDMP_UART_TX_BUF     8192U
 #define WDMP_DUMP_DONE_DELAY_MS 50  /* let the app resume its text reader    */
 
 static uint8_t s_read_buffer[READ_BLOCK_SIZE];
