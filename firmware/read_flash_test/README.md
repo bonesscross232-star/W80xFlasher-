@@ -20,13 +20,14 @@ does not intentionally modify existing Flash data.
 
 ## Boot-time self-test
 
-1. Initializes the SDK device named `iflash`.
-2. Queries Flash capacity and geometry.
-3. Reads from offset zero to the reported end of Flash, without skipping
+1. Reuses the UART0 device already initialized by SDK system startup for console logging (it must not be initialized a second time).
+2. Initializes the SDK device named `iflash`.
+3. Queries Flash capacity and geometry.
+4. Reads from offset zero to the reported end of Flash, without skipping
    ranges, in blocks of up to 4096 bytes.
-4. Updates one standard IEEE CRC32 across the complete sequence of bytes.
-5. Prints progress and a prefix CRC32 at 64 KiB intervals.
-6. Prints the total number of bytes read, the final CRC32, and
+5. Updates one standard IEEE CRC32 across the complete sequence of bytes.
+6. Prints progress and a prefix CRC32 at 64 KiB intervals.
+7. Prints the total number of bytes read, the final CRC32, and
    `FULL_FLASH_READ_OK` only after the entire range succeeds.
 
 ## WDMP v1 dump protocol
