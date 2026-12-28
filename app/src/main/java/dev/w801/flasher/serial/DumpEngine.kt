@@ -282,6 +282,7 @@ class DumpEngine(
             if (frame == null) {
                 // BEGIN уже целиком прочитан, но CRC32 payload не совпала.
                 // NAK безопасен: следующий кадр будет повтором BEGIN.
+                log("WDMP BEGIN: CRC32 payload НЕ совпала; отправляю NAK (0x15)")
                 sendCtrl(CTRL_NAK)
                 continue
             }
@@ -304,15 +305,20 @@ class DumpEngine(
                     throw DumpException("Недопустимый размер блока: $block")
                 }
 
+                log("WDMP BEGIN принят: seq=${frame.seq}, addr=${frame.addr}, total=$total, block=$block")
                 // BEGIN is a stop-and-wait frame too. The firmware does not
                 // send DATA until it receives this ACK; without it both sides
                 // wait until the firmware retries and eventually sends ABORT.
                 sendCtrl(CTRL_ACK)
-                log("BEGIN подтверждён (ACK): $total байт, блок $block")
 
                 return Pair(total, block)
             }
             // После команды dump первым кадром обязан быть BEGIN.
+            log("WDMP: вместо BEGIN получен кадр type=0x%02X seq=%d addr=%d payload=%d"
+                .format(frame.type, frame.seq, frame.addr, frame.payload.size))
+            if (frame.type == TYPE_ABORT) {
+                log("WDMP ABORT: плата прервала передачу до принятия BEGIN")
+            }
             throw DumpException("Вместо BEGIN получен кадр типа 0x%02X".format(frame.type))
         }
     }
@@ -341,6 +347,7 @@ class DumpEngine(
             else if (b == (MAGIC[0].toInt() and 0xFF)) 1 else 0
         }
 
+        log("WDMP: найден маркер WDMP; читаю оставшиеся 20 байт заголовка")
         // 2) остаток заголовка (20 байт) + полезная нагрузка
         val rem = ByteArray(20)
         readFill(rd, rem)
@@ -358,11 +365,19 @@ class DumpEngine(
         System.arraycopy(rem, 0, crcInput, 4, 14)
         // rem = байты кадра 4..23: ver(0) type(1) flags(2..3) seq(4..7)
         // addr(8..11) len(12..13) hdr_crc16(14..15) payload_crc32(16..19)
-        if (crc16(crcInput) != le16(rem, 14)) {
+        val actualHeaderCrc = crc16(crcInput)
+        val expectedHeaderCrc = le16(rem, 14)
+        if (actualHeaderCrc != expectedHeaderCrc) {
+            log("WDMP: CRC16 заголовка НЕ совпала: вычислено=0x%04X, принято=0x%04X"
+                .format(actualHeaderCrc, expectedHeaderCrc))
             throw DumpException("Повреждён заголовок WDMP (CRC16): безопасная синхронизация невозможна")
         }
 
         val version = rem[0].toInt() and 0xFF
+        val seq = le32(rem, 4)
+        val addr = le32(rem, 8)
+        log("WDMP header OK: ver=$version type=0x%02X seq=$seq addr=$addr len=$len hdrCRC=0x%04X"
+            .format(type, seq, addr, len, actualHeaderCrc))
         if (version != VERSION) {
             throw DumpException("Неподдерживаемая версия протокола: $version")
         }
@@ -375,11 +390,16 @@ class DumpEngine(
 
         val crc = CRC32()
         crc.update(payload)
-        if (crc.value != le32(rem, 16)) {
+        val expectedPayloadCrc = le32(rem, 16)
+        if (crc.value != expectedPayloadCrc) {
+            log("WDMP payload CRC32 НЕ совпала: type=0x%02X seq=$seq len=$len вычислено=0x%08X принято=0x%08X"
+                .format(type, seq, len, crc.value, expectedPayloadCrc))
             return null    // повреждён блок
         }
 
-        return Frame(type, le32(rem, 4), le32(rem, 8), payload)
+        log("WDMP frame OK: type=0x%02X seq=$seq addr=$addr payload=$len CRC32=0x%08X"
+            .format(type, seq, addr, len, crc.value))
+        return Frame(type, seq, addr, payload)
     }
 
     /** Дочитать байты после END: лог прошивки о завершении дампа. */
@@ -424,15 +444,17 @@ class DumpEngine(
     }
 
     private fun sendCtrl(byte: Int) {
+        val name = when (byte) {
+            CTRL_ACK -> "ACK"
+            CTRL_NAK -> "NAK"
+            CTRL_CAN -> "CAN"
+            else -> "control 0x%02X".format(byte)
+        }
         try {
             conn.write(byteArrayOf(byte.toByte()), 200)
+            log("WDMP CTRL TX: $name (0x%02X)".format(byte))
         } catch (e: Exception) {
-            val name = when (byte) {
-                CTRL_ACK -> "ACK"
-                CTRL_NAK -> "NAK"
-                CTRL_CAN -> "CAN"
-                else -> "control 0x%02X".format(byte)
-            }
+            log("WDMP CTRL TX ERROR: $name (0x%02X): ${e.message}".format(byte))
             throw DumpException("Не удалось отправить $name в плату: ${e.message}")
         }
     }
