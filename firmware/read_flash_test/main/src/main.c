@@ -28,7 +28,7 @@
 #define LOG_TAG "read_flash_test"
 #include "wm_log.h"
 
-#define READ_BLOCK_SIZE       4096U
+#define READ_BLOCK_SIZE       1024U
 #define PROGRESS_INTERVAL     (64U * 1024U)
 
 /* ------------------- WDMP v1 protocol (shared with the Android app) ------- */
