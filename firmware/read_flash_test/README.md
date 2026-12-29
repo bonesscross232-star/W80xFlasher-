@@ -24,7 +24,7 @@ does not intentionally modify existing Flash data.
 2. Initializes the SDK device named `iflash`.
 3. Queries Flash capacity and geometry.
 4. Reads from offset zero to the reported end of Flash, without skipping
-   ranges, in blocks of up to 4096 bytes.
+   ranges, using 1024-byte blocks in the current diagnostic build.
 5. Updates one standard IEEE CRC32 across the complete sequence of bytes.
 6. Prints progress and a prefix CRC32 at 64 KiB intervals.
 7. Prints the total number of bytes read, the final CRC32, and
@@ -107,8 +107,9 @@ of exactly N x 32 bytes is therefore silently lost.
 BEGIN and END frames are exactly 32 bytes (24-byte header + 8-byte payload)
 and were lost this way — 110 consecutive BEGIN retransmissions were never
 delivered, while the 24-byte ABORT frame (a short packet) always arrived.
-DATA frames (24 + 4096 = 4120 bytes) end with a 24-byte short packet and
-are unaffected.
+The current firmware uses 1024-byte DATA payloads (24 + 1024 = 1048 bytes),
+which also end with a 24-byte short packet. The protocol and Android parser
+still allow payloads up to 4096 bytes.
 
 To make every frame deliverable, the firmware appends one filler byte
 (0x00) after any frame whose total length is a multiple of 32 bytes, so
