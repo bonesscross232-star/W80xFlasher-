@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
@@ -326,6 +327,36 @@ class SerialConnection(private val context: Context) {
         } finally {
             readerLock.unlock()
         }
+    }
+
+    // ------------------------------------------------------------------ асинхронное чтение (путь дампа)
+
+    /**
+     * Асинхронный читатель bulk-IN endpoint'а моста для приёма дампа: запросы
+     * UsbRequest стоят в очереди ядра постоянно, поэтому непрерывный поток
+     * DATA-кадров WDMP не зависит от пауз приложения и не теряется в буфере
+     * моста (см. AsyncSerialReader). Требует UsbRequest-API уровня 33.
+     *
+     * @return читатель, либо null — на Android до 13, у устройства нет
+     *         bulk-IN endpoint'а или ядро не приняло запросы: вызывающий код
+     *         откатывается на синхронный PortReader.
+     */
+    fun openAsyncReader(onChunk: (ByteArray, Int) -> Unit): AsyncSerialReader? {
+        if (Build.VERSION.SDK_INT < AsyncSerialReader.MIN_API) return null
+        val connection = usbConnection ?: return null
+        val device = currentDevice ?: return null
+        val endpoint = device.interfaces.asSequence()
+            .flatMap { it.endpoints.asSequence() }
+            .firstOrNull { ep ->
+                ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK &&
+                    ep.direction == UsbConstants.USB_DIR_IN
+            } ?: return null
+        val reader = AsyncSerialReader(connection, endpoint, onChunk)
+        if (!reader.start()) {
+            reader.close()
+            return null
+        }
+        return reader
     }
 
     // ------------------------------------------------------------------ операции с портом

@@ -6,6 +6,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.IOException
 import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicLong
 import java.util.zip.CRC32
 
 /**
@@ -15,7 +16,10 @@ import java.util.zip.CRC32
  *
  * Схема владения портом повторяет FlashEngine: фоновый поток чтения монитора
  * приостанавливается (SerialConnection.pauseReader), портом единолично
- * владеет движок и читает байты через PortReader; по окончании чтение
+ * владеет движок и читает байты через асинхронный USB-читатель
+ * (AsyncSerialReader: запросы к IN-endpoint стоят в ядре постоянно, поэтому
+ * непрерывный поток DATA-кадров не теряется в паузах приложения); если мост
+ * не даёт такого доступа — через синхронный PortReader. По окончании чтение
  * монитора возобновляется. Текстовый режим и бинарный приём не смешиваются:
  * пока идёт приём, сырые байты в текст монитора не попадают.
  *
@@ -76,10 +80,18 @@ class DumpEngine(
         private const val WAIT_BEGIN_TOTAL_MS = 90_000L   // прошивка может быть ещё в загрузочном тесте
         private const val BYTE_TIMEOUT_MS = 10_000        // за один байт внутри кадра
         private const val NAK_BUDGET = 3                  // повреждённых кадров подряд до отказа
-        private const val TAIL_READ_MS = 3000L             // вычитать лог прошивки после END
+        private const val TAIL_READ_MS = 3000L             // вычитывать лог прошивки после END
     }
 
-    private var reader: PortReader? = null
+    private var reader: ByteSource? = null
+
+    /** HEX-дамп сырых USB-чанков нужен только до BEGIN: в фазе DATA он захламляет монитор и тормозит приём. */
+    @Volatile
+    private var verboseRx = true
+
+    /** Счётчики принятых по USB чанков/байт для итоговой строки диагностики. */
+    private val usbRxChunks = AtomicLong(0)
+    private val usbRxBytes = AtomicLong(0)
 
     /**
      * Все диагностические строки помечаются временем (elapsedRealtime, мс):
@@ -96,7 +108,7 @@ class DumpEngine(
      * Принять полный дамп Flash в выбранный файл.
      *
      * @param openOutput открывает выходной поток файла (вызывается после
-     *        успешного BEGIN-кадра).
+     *        успешного BEGIN-кадра, до отправки ACK по нему).
      * @param deleteOutput удаляет частичный файл при ошибке/отмене.
      * @return итоговые размер и CRC32 принятого образа.
      */
@@ -117,7 +129,14 @@ class DumpEngine(
             // ---- фаза 1: ожидание BEGIN --------------------------------------
             val begin = waitBegin(rd)
 
+            // Файл открываем ДО отправки ACK по BEGIN: пока ACK не отправлен,
+            // прошивка DATA не шлёт, и пауза на открытие SAF-файла не
+            // оставляет мост без читающего запроса (в синхронном режиме это
+            // окно потери байтов; в асинхронном — просто аккуратность).
             output = openOutput()
+            sendCtrl(CTRL_ACK)
+            verboseRx = false   // дальше бинарный поток — HEX-дамп чанков не нужен
+
             val crc = CRC32()
             var received = 0L
             val total = begin.first
@@ -222,6 +241,7 @@ class DumpEngine(
                         }
                         sendCtrl(CTRL_ACK)
                         log("Дамп принят целиком: $totalEnd байт, CRC32 0x%08X".format(totalCrc))
+                        log("USB RX всего: ${usbRxChunks.get()} чанков, ${usbRxBytes.get()} байт")
                         drainFirmwareTail(rd)
                         onProgress(
                             DumpProgress(
@@ -256,6 +276,7 @@ class DumpEngine(
             onProgress(DumpProgress(Phase.CANCELED, "Приём отменён"))
             throw e
         } catch (e: DumpException) {
+            log("USB RX всего: ${usbRxChunks.get()} чанков, ${usbRxBytes.get()} байт")
             // После принятого ABORT плата уже завершает обмен и выдаёт
             // диагностическую строку. Не посылаем CAN поверх этого лога.
             if (e !is FirmwareAbortException) bestEffortCancel()
@@ -282,22 +303,45 @@ class DumpEngine(
     private fun begin() {
         val p = conn.port ?: throw DumpException("Порт не подключён")
         conn.pauseReader()
-        reader = PortReader(p) { bytes, count ->
-            val shown = minOf(count, 48)
-            val hex = bytes.take(shown).joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
-            val suffix = if (count > shown) " ... (+${count - shown} bytes)" else ""
-            log("WDMP USB RX: $count bytes HEX=$hex$suffix")
+
+        // Диагностика чанков: счётчики ведутся всегда, HEX — только до
+        // BEGIN (в фазе DATA построчный HEX захламлял монитор и тормозил приём).
+        val onChunk: (ByteArray, Int) -> Unit = { bytes, count ->
+            usbRxChunks.incrementAndGet()
+            usbRxBytes.addAndGet(count.toLong())
+            if (verboseRx) {
+                val shown = minOf(count, 48)
+                val hex = bytes.take(shown).joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+                val suffix = if (count > shown) " ... (+${count - shown} bytes)" else ""
+                log("WDMP USB RX: $count bytes HEX=$hex$suffix")
+            }
         }
+
+        // Приоритет — асинхронному читателю: запросы UsbRequest стоят в
+        // очереди ядра непрерывно, и поток DATA-кадров не зависит от пауз
+        // приложения. Для Android до 13 и мостов без bulk-IN endpoint'а —
+        // синхронное чтение как раньше.
+        reader = conn.openAsyncReader(onChunk) ?: PortReader(p, onChunk)
+        log(
+            "WDMP: приём через ${
+                if (reader is AsyncSerialReader) "асинхронный USB-читатель" else "синхронный PortReader"
+            }"
+        )
     }
 
     private fun finish() {
         // ВАЖНО: в отличие от FlashEngine, RTS/DTR не трогаем — сброс платы
         // во время приёма не нужен и вреден.
+        // Асинхронный читатель закрываем ДО возврата порта монитору: пока его
+        // запросы стоят в очереди ядра, синхронный read() монитора обращался
+        // бы к тому же endpoint'у.
+        reader?.close()
+        reader = null
         conn.resumeReader()
     }
 
     /** Ожидание BEGIN-кадра; шум до него отбрасывается. Возвращает (total, blockSize). */
-    private suspend fun waitBegin(rd: PortReader): Pair<Long, Int> {
+    private suspend fun waitBegin(rd: ByteSource): Pair<Long, Int> {
         val deadline = SystemClock.elapsedRealtime() + WAIT_BEGIN_TOTAL_MS
         while (true) {
             currentCoroutineContext().ensureActive()
@@ -338,11 +382,10 @@ class DumpEngine(
                 }
 
                 log("WDMP BEGIN принят: seq=${frame.seq}, addr=${frame.addr}, total=$total, block=$block")
-                // BEGIN is a stop-and-wait frame too. The firmware does not
-                // send DATA until it receives this ACK; without it both sides
-                // wait until the firmware retries and eventually sends ABORT.
-                sendCtrl(CTRL_ACK)
-
+                // ACK по BEGIN отправляет вызывающий код (receiveDump):
+                // сначала он открывает файл приёма и лишь потом разрешает
+                // прошивке слать DATA — иначе между ACK и первым DATA-кадром
+                // возникает пауза, в которой мост теряет поток.
                 return Pair(total, block)
             }
             // После команды dump первым кадром обязан быть BEGIN.
@@ -363,7 +406,7 @@ class DumpEngine(
      * отправить NAK. Ошибка CRC16 заголовка фатальна: длине payload доверять
      * нельзя, а значит безопасно восстановить границу следующего кадра нельзя.
      */
-    private suspend fun readFrameOrNull(rd: PortReader, beginDeadline: Long = 0L): Frame? {
+    private suspend fun readFrameOrNull(rd: ByteSource, beginDeadline: Long = 0L): Frame? {
         // 1) ищем магию «WDMP», шум пропускаем
         var matched = 0
         var idleReads = 0
@@ -459,7 +502,7 @@ class DumpEngine(
     }
 
     /** Дочитать байты после END: лог прошивки о завершении дампа. */
-    private suspend fun drainFirmwareTail(rd: PortReader) {
+    private suspend fun drainFirmwareTail(rd: ByteSource) {
         // Читаем сразу, без слепой задержки: буфер USB-приёма без
         // выставленного запроса вмещает всего ~230 байт, и любая пауза
         // гарантированно теряет начало диагностического вывода прошивки.
@@ -486,7 +529,7 @@ class DumpEngine(
         val payload: ByteArray
     )
 
-    private suspend fun readFill(rd: PortReader, buf: ByteArray) {
+    private suspend fun readFill(rd: ByteSource, buf: ByteArray) {
         var pos = 0
         val deadline = SystemClock.elapsedRealtime() + BYTE_TIMEOUT_MS
         while (pos < buf.size) {
