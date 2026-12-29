@@ -24,9 +24,6 @@ import dev.w801.flasher.serial.DumpEngine
 import dev.w801.flasher.serial.FlashEngine
 import dev.w801.flasher.serial.SerialConnection
 import dev.w801.flasher.serial.W80xProtocol
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -42,12 +39,6 @@ class MainActivity : AppCompatActivity() {
     private val filePicker = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri -> uri?.let { model.pickFile(it) } }
-
-    // SAF-выбор файла для дампа: создаём новый документ (octet-stream),
-    // предложенное имя подставляем при запуске
-    private val dumpFilePicker = registerForActivityResult(
-        ActivityResultContracts.CreateDocument("application/octet-stream")
-    ) { uri -> uri?.let { model.startDump(it) } }
 
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -252,16 +243,8 @@ class MainActivity : AppCompatActivity() {
         card.btnRtsReset.setOnClickListener { model.pulseReset() }
         card.switchRts.setOnCheckedChangeListener { _, checked -> model.setRtsHold(checked) }
 
-        // приём дампа Flash: SAF-создание файла и запуск приёма
-        card.btnDump.setOnClickListener {
-            if (model.dumpRunning.value == true) return@setOnClickListener
-            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
-            try {
-                dumpFilePicker.launch("w80x_dump_$stamp.bin")
-            } catch (_: Exception) {
-                model.userMessage.value = "Не удалось открыть выбор файла"
-            }
-        }
+        // Кнопка дампа оставлена в интерфейсе, но отключена до завершения
+        // аппаратной проверки WDMP и включения функции в следующем релизе.
         // во время приёма — отменить (CAN + удаление частичного файла),
         // после терминальной фазы — скрыть строку результата
         card.btnDumpCancel.setOnClickListener {
@@ -522,7 +505,7 @@ class MainActivity : AppCompatActivity() {
         mon.btnSend.isEnabled = connected && !running && !dumping
         mon.btnRtsReset.isEnabled = connected && !running && !dumping
         mon.switchRts.isEnabled = connected && !running && !dumping
-        mon.btnDump.isEnabled = connected && !running && !dumping
+        mon.btnDump.isEnabled = false
     }
 
     // ------------------------------------------------------------------ вспомогательное
