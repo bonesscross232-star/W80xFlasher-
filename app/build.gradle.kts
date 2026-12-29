@@ -51,8 +51,8 @@ android {
         applicationId = "dev.w801.flasher"
         minSdk = 24
         targetSdk = 34
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 3
+        versionName = "1.0.0"
     }
 
     buildTypes {
