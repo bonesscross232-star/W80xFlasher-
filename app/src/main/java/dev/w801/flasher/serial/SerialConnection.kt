@@ -345,8 +345,13 @@ class SerialConnection(private val context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
         val connection = usbConnection ?: return null
         val device = currentDevice ?: return null
-        val endpoint = device.interfaces.asSequence()
-            .flatMap { it.endpoints.asSequence() }
+        // UsbDevice не имеет getInterfaces(): интерфейсы достаются по индексу
+        // через getInterface(i)/interfaceCount, endpoint'ы — аналогично.
+        val endpoint = (0 until device.interfaceCount).asSequence()
+            .map(device::getInterface)
+            .flatMap { iface ->
+                (0 until iface.endpointCount).asSequence().map(iface::getEndpoint)
+            }
             .firstOrNull { ep ->
                 ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK &&
                     ep.direction == UsbConstants.USB_DIR_IN
