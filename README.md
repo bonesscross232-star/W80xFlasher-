@@ -8,6 +8,10 @@ Android-приложение для прошивки чипов **WinnerMicro W8
 WM IoT SDK (wm_iot_sdk)** компании WinnerMicro, включая кадры смены скорости,
 стирания и перезагрузки, ожидание 5 подряд символов «C» и XMODEM-1K.
 
+> Полная история разработки, список подтверждённых достижений и подробное объяснение
+> обмена ROM/XMODEM и WDMP (кто кому отправляет C, ACK, NAK, CAN, BEGIN, DATA и END)
+> находятся в [CHANGELOG.md](CHANGELOG.md).
+
 ## 1. Поддерживаемые платы
 
 | Параметр | W801 | W806 |
@@ -49,7 +53,7 @@ WM IoT SDK (wm_iot_sdk)** компании WinnerMicro, включая кадр�
 
 Требования:
 
-- Android Studio **Hedgehog (2023.1.1) или новее** (AGP 8.2.2), JDK 17 (входит в Studio).
+- Android Studio с поддержкой **Android Gradle Plugin 8.6.1** (например, Ladybug 2024.2.1 или новее), JDK 17 (входит в Studio), Gradle 8.7.
 
 Шаги:
 
@@ -58,15 +62,16 @@ WM IoT SDK (wm_iot_sdk)** компании WinnerMicro, включая кадр�
    тянется с JitPack — репозиторий уже прописан в `settings.gradle.kts`).
 3. Подключите телефон, включите отладку по USB, нажмите **Run**.
 
-> Примечание: в репозитории нет `gradle-wrapper.jar` (бинарник не хранят в
-> исходниках) — при необходимости выполните `gradle wrapper --gradle-version 8.4`
-> в каталоге проекта или укажите в Studio локальный дистрибутив Gradle 8.4+.
-
-Сборка из консоли: `./gradlew assembleDebug` (после генерации wrapper).
+> Примечание: в репозитории пока нет Gradle Wrapper (`gradlew` и `gradle-wrapper.jar`).
+> Для локальной сборки установите Gradle **8.7** и выполните `gradle assembleDebug`
+> или `gradle assembleDebug assembleRelease`. В Android Studio выберите Gradle 8.7
+> для проекта. Не используйте Gradle 8.4: он не соответствует AGP 8.6.1.
 
 Сборка через GitHub Actions (без Android Studio): в репозитории есть workflow
-`.github/workflows/build-apk.yml` — на каждый push в `main` (или запуск вручную:
-вкладка **Actions → Build APK → Run workflow**) собираются debug- и release-APK.
+`.github/workflows/build-apk.yml` — запускается при push в `main`, для Pull Request
+и вручную через **Actions → Build APK → Run workflow**. Workflow собирает debug- и
+release-APK. Для CI используется JDK 17 и Gradle 8.7; токен GitHub ограничен правом
+`contents: read`.
 Готовые файлы скачиваются в **Artifacts** запуска (группа `W80xFlasher-APK`):
 debug-APK подписан debug-ключом и сразу ставится на устройство, release-APK
 не подписан (подпишите своим ключом).

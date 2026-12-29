@@ -4,20 +4,28 @@
     android:layout_height="match_parent"
     android:orientation="vertical">
 
-    <!-- Панель управления монитором -->
+    <!--
+        Верхняя панель разбита на две строки, чтобы помещаться на узких
+        (портретных) экранах без обрезки: строка 1 — статус и RTS-переключатель,
+        строка 2 — кнопки с равными весами (растягиваются на широких экранах).
+    -->
+
+    <!-- Строка 1: статус соединения + RTS-переключатель -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingLeft="8dp" android:paddingRight="8dp"
-        android:paddingTop="4dp" android:paddingBottom="4dp">
+        android:paddingTop="4dp" android:paddingBottom="2dp">
 
         <TextView
             android:id="@+id/text_conn_info"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
+            android:singleLine="true"
+            android:ellipsize="end"
             android:text="@string/status_disconnected"
             android:textAppearance="?attr/textAppearanceBodySmall" />
 
@@ -26,24 +34,65 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="@string/rts_switch" />
+    </LinearLayout>
+
+    <!-- Строка 2: кнопки панели управления -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:paddingLeft="8dp" android:paddingRight="8dp"
+        android:paddingTop="2dp" android:paddingBottom="4dp">
 
         <Button
             android:id="@+id/btn_rts_reset"
             style="?attr/materialButtonOutlinedStyle"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="8dp"
+            android:layout_width="0dp"
+            android:layout_height="44dp"
+            android:layout_weight="1"
             android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:singleLine="true"
+            android:ellipsize="none"
+            android:gravity="center"
+            android:textSize="11sp"
+            android:paddingLeft="2dp"
+            android:paddingRight="2dp"
             android:text="@string/btn_rts_reset" />
 
         <Button
             android:id="@+id/btn_clear"
             style="?attr/materialButtonOutlinedStyle"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
+            android:layout_width="0dp"
+            android:layout_height="44dp"
+            android:layout_weight="1"
             android:layout_marginStart="8dp"
             android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:singleLine="true"
+            android:ellipsize="none"
+            android:gravity="center"
+            android:textSize="11sp"
+            android:paddingLeft="2dp"
+            android:paddingRight="2dp"
             android:text="@string/btn_clear" />
+
+        <Button
+            android:id="@+id/btn_dump"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="0dp"
+            android:layout_height="44dp"
+            android:layout_weight="1"
+            android:layout_marginStart="8dp"
+            android:minWidth="0dp"
+            android:minHeight="0dp"
+            android:singleLine="true"
+            android:ellipsize="none"
+            android:gravity="center"
+            android:textSize="11sp"
+            android:paddingLeft="2dp"
+            android:paddingRight="2dp"
+            android:text="@string/btn_dump" />
     </LinearLayout>
 
     <!-- Терминал -->
@@ -55,6 +104,12 @@
         android:background="@color/terminal_bg"
         android:fillViewport="true">
 
+        <!--
+            textIsSelectable: долгое нажатие выделяет текст, системное меню
+            предлагает «Копировать». Обычное перетаскивание по-прежнему
+            прокручивает ScrollView (выделение начинается только с долгого
+            нажатия), очистка и автопрокрутка работают как раньше.
+        -->
         <TextView
             android:id="@+id/text_monitor"
             android:layout_width="match_parent"
@@ -62,8 +117,55 @@
             android:fontFamily="monospace"
             android:padding="8dp"
             android:textColor="@color/terminal_text"
+            android:textIsSelectable="true"
             android:textSize="12sp" />
     </ScrollView>
+
+    <!-- Прогресс приёма дампа (показывается во время и после приёма) -->
+    <LinearLayout
+        android:id="@+id/layout_dump"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingLeft="8dp" android:paddingRight="8dp"
+        android:paddingTop="4dp" android:paddingBottom="4dp"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/text_dump_status"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:singleLine="true"
+                android:ellipsize="end"
+                android:textAppearance="?attr/textAppearanceBodySmall" />
+
+            <Button
+                android:id="@+id/btn_dump_cancel"
+                style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:paddingLeft="12dp" android:paddingRight="12dp"
+                android:text="@string/btn_dump_cancel" />
+        </LinearLayout>
+
+        <ProgressBar
+            android:id="@+id/progress_dump"
+            style="?android:attr/progressBarStyleHorizontal"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:max="100" />
+    </LinearLayout>
 
     <!-- Отправка -->
     <LinearLayout

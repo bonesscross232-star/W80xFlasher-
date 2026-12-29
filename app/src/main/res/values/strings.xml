@@ -31,6 +31,7 @@
     <string name="led_col_led">LED</string>
     <string name="led_col_pin">Пин</string>
     <string name="led_col_func">Функция</string>
+    <string name="btn_load_demo_firmware">Загрузить тестовую прошивку</string>
 
     <!-- Монитор -->
     <string name="monitor_hint">Отправить в порт</string>
@@ -38,6 +39,11 @@
     <string name="btn_clear">Очистить</string>
     <string name="btn_rts_reset">RTS-сброс</string>
     <string name="rts_switch">RTS (сброс)</string>
+
+    <!-- Приём дампа Flash -->
+    <string name="btn_dump">Дамп…</string>
+    <string name="btn_dump_cancel">Отмена</string>
+    <string name="btn_dump_dismiss">Скрыть</string>
 
     <!-- Навигация -->
     <string name="nav_flash">Прошивка</string>

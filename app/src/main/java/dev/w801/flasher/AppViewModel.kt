@@ -11,6 +11,7 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.viewModelScope
 import com.hoho.android.usbserial.driver.UsbSerialDriver
+import dev.w801.flasher.serial.DumpEngine
 import dev.w801.flasher.serial.FlashEngine
 import dev.w801.flasher.serial.SerialConnection
 import dev.w801.flasher.serial.W80xProtocol
@@ -27,11 +28,11 @@ import java.util.Locale
 
 /**
  * Общая ViewModel: владеет USB-соединением, логом монитора, настройками и
- * задачей прошивки (переживает поворот экрана).
+ * задачами прошивки и приёма дампа (переживает поворот экрана).
  */
 class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.Listener {
 
-    data class SelectedFile(val uri: Uri, val name: String, val size: Long)
+    data class SelectedFile(val uri: Uri?, val name: String, val size: Long, val assetName: String? = null, val targetBoardId: String? = null)
     data class DeviceItem(val driver: UsbSerialDriver, val label: String)
 
     companion object {
@@ -55,6 +56,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     val userMessage = MutableLiveData("")
     val flashRunning = MutableLiveData(false)
 
+    /** Прогресс приёма дампа: null — приёма не было; терминальные фазы (DONE/FAILED/CANCELED) держатся до следующего приёма. */
+    val dumpProgress = MutableLiveData<DumpEngine.DumpProgress?>(null)
+    val dumpRunning = MutableLiveData(false)
+
     var flashBaud: Int = prefs.getInt("flash_baud", W80xProtocol.BASE_BAUD)
         private set
     var monitorBaud: Int = prefs.getInt("monitor_baud", W80xProtocol.BASE_BAUD)
@@ -65,6 +70,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         private set
 
     private var flashJob: Job? = null
+    private var dumpJob: Job? = null
 
     private val monitorBuf = StringBuilder()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -93,7 +99,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     fun setMonitorBaud(baud: Int) {
         monitorBaud = baud
         prefs.edit().putInt("monitor_baud", baud).apply()
-        if (serial.port != null && flashJob?.isActive != true) {
+        if (serial.port != null && flashJob?.isActive != true && dumpJob?.isActive != true) {
             viewModelScope.launch(Dispatchers.IO) {
                 try {
                     serial.setBaud(baud)
@@ -121,10 +127,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         board.value = b
         // выбранный файл может не влезать во флеш новой платы
         val f = selectedFile.value
-        if (f != null && f.size > b.flashBytes) {
+        if (f != null && (f.size > b.flashBytes || (f.targetBoardId != null && f.targetBoardId != b.id))) {
             selectedFile.value = null
-            userMessage.value =
+            userMessage.value = if (f.targetBoardId != null) {
+                "Встроенный образ ${f.name} сброшен: выбрана другая плата (${b.displayName})"
+            } else {
                 "Файл «${f.name}» (${formatSize(f.size)}) не помещается во флеш платы ${b.displayName} — выберите другой файл"
+            }
         }
     }
 
@@ -149,6 +158,56 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     fun disconnect() = serial.disconnect()
 
     // ------------------------------------------------------------ файл прошивки
+
+    /** Загружает встроенный образ, подготовленный Gradle отдельно под выбранную плату. */
+    fun loadDemoFirmware() {
+        if (flashJob?.isActive == true) return
+        val b = board.value ?: Boards.W801
+        val assetName = when (b.id) {
+            Boards.W806.id -> "demo/W80xDemo-W806.fls"
+            else -> "demo/W80xDemo-W801.fls"
+        }
+        try {
+            val actualSize = getApplication<Application>().assets.open(assetName).use { input ->
+                val header = ByteArray(4)
+                var headerRead = 0
+                while (headerRead < header.size) {
+                    val n = input.read(header, headerRead, header.size - headerRead)
+                    if (n < 0) break
+                    headerRead += n
+                }
+                if (headerRead != 4 ||
+                    header[0] != 0x9F.toByte() || header[1] != 0xFF.toByte() ||
+                    header[2] != 0xFF.toByte() || header[3] != 0xA0.toByte()
+                ) {
+                    throw IOException("Неверная сигнатура FLS")
+                }
+                var count = headerRead.toLong()
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    count += n
+                }
+                count
+            }
+            if (actualSize !in 31648L..b.flashBytes) {
+                throw IOException(
+                    "Недопустимый размер образа: $actualSize байт. Для ${b.displayName} допустимо 31648..${b.flashBytes} байт"
+                )
+            }
+            selectedFile.value = SelectedFile(
+                uri = null,
+                name = assetName.substringAfterLast('/'),
+                size = actualSize,
+                assetName = assetName,
+                targetBoardId = b.id
+            )
+            userMessage.value = "Загружен встроенный демо-образ для ${b.displayName}"
+        } catch (e: Exception) {
+            userMessage.value = "Не удалось загрузить демо-прошивку: ${e.message}"
+        }
+    }
 
     fun pickFile(uri: Uri) {
         val resolver = getApplication<Application>().contentResolver
@@ -194,7 +253,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             return
         }
         if (flashJob?.isActive == true) return
+        if (dumpJob?.isActive == true) {
+            userMessage.value = "Дождитесь окончания приёма дампа"
+            return
+        }
         val b = board.value ?: Boards.W801
+        if (f.targetBoardId != null && f.targetBoardId != b.id) {
+            userMessage.value = "Образ предназначен для другой платы. Загрузите демо-прошивку заново."
+            return
+        }
         startEngine { engine ->
             logFlash("=== Плата: ${b.displayName} — ${b.chipLine} ===")
             logFlash("=== Прошивание: ${f.name} (${formatSize(f.size)}) ===")
@@ -208,6 +275,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             return
         }
         if (flashJob?.isActive == true) return
+        if (dumpJob?.isActive == true) {
+            userMessage.value = "Дождитесь окончания приёма дампа"
+            return
+        }
         startEngine { engine ->
             logFlash("=== Тест связи ===")
             val banner = engine.flashTest()
@@ -216,8 +287,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     }
 
     private fun openStream(f: SelectedFile): () -> InputStream = {
-        getApplication<Application>().contentResolver.openInputStream(f.uri)
-            ?: throw IOException("Не удалось открыть выбранный файл")
+        if (f.assetName != null) {
+            getApplication<Application>().assets.open(f.assetName)
+        } else {
+            val uri = f.uri ?: throw IOException("Не указан источник файла")
+            getApplication<Application>().contentResolver.openInputStream(uri)
+                ?: throw IOException("Не удалось открыть выбранный файл")
+        }
     }
 
     private fun startEngine(action: suspend (FlashEngine) -> Unit) {
@@ -251,12 +327,77 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         }
     }
 
+    // ------------------------------------------------------------ приём дампа Flash
+
+    /**
+     * Начать приём дампа Flash по протоколу WDMP в файл [uri]
+     * (выбран через SAF, CreateDocument). Файл создаётся пустым и заполняется
+     * поточно; при ошибке или отмене частичный файл удаляется.
+     */
+    fun startDump(uri: Uri) {
+        if (serial.port == null) {
+            userMessage.value = "Сначала подключитесь к плате"
+            return
+        }
+        if (flashJob?.isActive == true) {
+            userMessage.value = "Дождитесь окончания прошивания"
+            return
+        }
+        if (dumpJob?.isActive == true) return
+        val resolver = getApplication<Application>().contentResolver
+        val expectedFlashBytes = board.value?.flashBytes
+        dumpRunning.value = true
+        dumpJob = viewModelScope.launch(Dispatchers.IO) {
+            val engine = DumpEngine(
+                serial,
+                ::logFlash,
+                expectedFlashBytes = expectedFlashBytes
+            ) { p -> dumpProgress.postValue(p) }
+            try {
+                engine.receiveDump(
+                    openOutput = {
+                        resolver.openOutputStream(uri, "w")
+                            ?: throw IOException("Не удалось открыть выбранный файл для записи")
+                    },
+                    deleteOutput = {
+                        try {
+                            resolver.delete(uri, null, null)
+                        } catch (_: Exception) {
+                        }
+                    }
+                )
+            } catch (e: DumpEngine.DumpException) {
+                logFlash("ОШИБКА приёма дампа: ${e.message}")
+            } catch (e: CancellationException) {
+                logFlash("Приём дампа отменён")
+            } catch (e: Exception) {
+                logFlash("ОШИБКА приёма дампа: ${e.message}")
+            } finally {
+                dumpRunning.postValue(false)
+            }
+        }
+    }
+
+    /** Отменить приём дампа (движок отправит прошивке CAN и удалит частичный файл). */
+    fun cancelDump() {
+        dumpJob?.let { if (it.isActive) it.cancel() }
+    }
+
+    /** Скрыть строку результата дампа после терминальной фазы (кнопка «Скрыть»). */
+    fun dismissDumpResult() {
+        dumpProgress.value = null
+    }
+
     // ------------------------------------------------------------ монитор порта
 
     fun sendMonitorText(text: String, ending: String) {
         if (text.isEmpty()) return
         if (serial.port == null) {
             userMessage.value = "Порт не подключён"
+            return
+        }
+        if (dumpJob?.isActive == true) {
+            userMessage.value = "Идёт приём дампа — отправка текста временно недоступна"
             return
         }
         val payload = (text + ending).toByteArray(Charsets.UTF_8)
@@ -300,8 +441,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     // ------------------------------------------------------------ SerialConnection.Listener
 
     override fun onSerialData(data: ByteArray) {
-        // во время прошивки лог пишет движок, сырые байты не дублируем
-        if (flashJob?.isActive == true) return
+        // во время прошивки лог пишет движок, сырые байты не дублируем;
+        // во время приёма дампа портом тоже владеет движок
+        if (flashJob?.isActive == true || dumpJob?.isActive == true) return
         val decoded = String(data, Charsets.UTF_8).replace("\r", "")
         val clean = StringBuilder(decoded.length)
         for (ch in decoded) {

@@ -182,12 +182,12 @@ class FlashEngine(
                     conn.write(byteArrayOf(W80xProtocol.ESC.toByte()))
                     continue
                 }
-                if (b == W80xProtocol.CHAR_C) {
+                if (b == W80xProtocol.CHAR_C || b == 0x50) {
                     cnt++
                     if (cnt >= W80xProtocol.SYNC_THRESHOLD) {
                         val s = banner.toString().trim()
                         if (s.isNotEmpty()) log("Загрузчик ответил: $s")
-                        log("Синхронизация установлена (получено $cnt символов 'C' подряд)")
+                        log("Синхронизация установлена (получено $cnt символов C/P подряд)")
                         onProgress(FlashProgress(Phase.SYNC, "Загрузчик на связи"))
                         return s
                     }
@@ -268,13 +268,14 @@ class FlashEngine(
             currentCoroutineContext().ensureActive()
             val b = rd.readByte(100)
             if (b >= 0) {
-                if (b == W80xProtocol.CHAR_C) {
+                if (b == W80xProtocol.CHAR_C || b == 0x50) {
                     cnt++
                     if (cnt >= W80xProtocol.SYNC_THRESHOLD) break
                 } else {
-                    throw FlashException(
-                        "Стирание не удалось: загрузчик ответил байтом 0x%02X".format(b)
-                    )
+                    // Баннеры и случайные байты не должны срывать стирание:
+                    // как wm_tool, сбрасываем серию и продолжаем ждать C/P.
+                    cnt = 0
+                    log("erase: посторонний байт 0x%02X — игнорирую".format(b))
                 }
             }
             val elapsed = SystemClock.elapsedRealtime() - start
@@ -288,22 +289,33 @@ class FlashEngine(
         log("Флеш стёрт")
     }
 
-    /** Смена скорости — как use_baudrate() из flash.py: кадр, 20 мс, переключение порта, 20 мс. */
+    /** Смена скорости: даём загрузчику время применить команду до и после перенастройки USB-UART. */
     private suspend fun switchBaud(baud: Int) {
         val cmd = W80xProtocol.BAUD_CMDS[baud]
             ?: throw FlashException("Неподдерживаемая скорость: $baud")
         onProgress(FlashProgress(Phase.BAUD, "Переключение на $baud бод…"))
         log("Смена скорости: ${W80xProtocol.toHex(cmd)} -> $baud бод")
         conn.write(cmd)
-        delay(20)
+        delay(75)
         conn.setBaud(baud)
-        delay(20)
+        delay(75)
         reader?.drain()
     }
 
     /** Одна попытка XMODEM-передачи файла (true при успехе). */
     private suspend fun attemptTransfer(openStream: () -> InputStream, size: Long): Boolean {
         val rd = reader!!
+        // Синхронизация/erase могут оставить лишние C/P в программном или USB-буфере.
+        // Сбрасываем их до старта XMODEM, чтобы старый C не был принят за ACK блока.
+        rd.drain()
+        try {
+            conn.port?.purgeHwBuffers(false, true)
+            log("XMODEM: аппаратный RX-буфер очищен")
+        } catch (_: UnsupportedOperationException) {
+            log("XMODEM: драйвер не поддерживает purgeHwBuffers; очищен только буфер приложения")
+        } catch (e: Exception) {
+            log("XMODEM: аппаратная очистка RX недоступна: " + e.message + "; продолжаю с программной очисткой")
+        }
         onProgress(FlashProgress(Phase.TRANSFER, "Передача файла (XMODEM-1K)…"))
         log("Передача файла: $size байт, XMODEM-1K, блоки 1024 байта, CRC16")
 

@@ -1,14 +1,12 @@
 # CI: сборка APK (debug + release) через GitHub Actions.
 #
 # Особенности:
-#  - Gradle 8.4 ставится экшеном gradle/actions/setup-gradle (в репозитории нет
-#    gradle-wrapper.jar, поэтому ./gradlew не используется); версия соответствует
-#    AGP 8.2.2 (минимум Gradle 8.2).
-#  - Зависимость com.github.mik3y:usb-serial-for-android тянется с JitPack —
-#    на раннере есть доступ в сеть, ничего дополнительно настраивать не нужно.
-#  - Итоговые APK доступны в Artifacts запуска. Debug-APK подписан debug-ключом
-#    и сразу ставится на устройство; release-APK НЕ подписан (подпишите своим
-#    ключом или соберите подписанный вариант через secrets).
+#  - Gradle 8.7 устанавливается экшеном gradle/actions/setup-gradle;
+#    в репозитории нет gradle-wrapper.jar, поэтому ./gradlew не используется.
+#  - AGP 8.6.1 требует Gradle 8.7 и JDK 17.
+#  - Демо-прошивки собираются из исходников в CI, а не распаковываются
+#    из заранее закодированного GZIP-архива.
+#  - Debug-APK подписан debug-ключом; release-APK пока не подписан.
 name: Build APK
 
 on:
@@ -16,6 +14,9 @@ on:
     branches: [ main ]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -35,10 +36,16 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Установить Gradle 8.4
+      - name: Установить Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.4'
+          gradle-version: '8.7'
+
+      - name: Установить инструменты сборки W80x
+        run: bash firmware/tools/install_w80x_core.sh
+
+      - name: Собрать тестовые прошивки W801 и W806
+        run: bash firmware/tools/build_demo.sh
 
       - name: Сборка APK
         run: gradle assembleDebug assembleRelease --stacktrace

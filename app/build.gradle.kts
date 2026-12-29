@@ -3,9 +3,49 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+val demoFirmwareAssets = layout.buildDirectory.dir("generated/demoFirmwareAssets")
+val demoFirmwareFiles = listOf(
+    rootProject.file("firmware/prebuilt/W80xDemo-W801.fls") to (2 * 1024 * 1024),
+    rootProject.file("firmware/prebuilt/W80xDemo-W806.fls") to (1 * 1024 * 1024)
+)
+
+val generateDemoFirmwareAssets by tasks.registering {
+    inputs.files(demoFirmwareFiles.map { it.first })
+    outputs.dir(demoFirmwareAssets)
+
+    doLast {
+        if (!demoFirmwareFiles.all { (file, _) -> file.isFile }) {
+            throw GradleException(
+                "Не найдены собранные демо-прошивки. Сначала выполните firmware/tools/install_w80x_core.sh и firmware/tools/build_demo.sh"
+            )
+        }
+
+        val expectedMagic = byteArrayOf(0x9F.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xA0.toByte())
+        val outputDir = demoFirmwareAssets.get().dir("demo").asFile
+        outputDir.mkdirs()
+
+        demoFirmwareFiles.forEach { (source, expectedSize) ->
+            val image = source.readBytes()
+            check(image.size in 31648..expectedSize) {
+                "${source.name}: размер ${image.size} байт вне допустимого диапазона 31648..$expectedSize"
+            }
+            check(image.copyOfRange(0, 4).contentEquals(expectedMagic)) {
+                "${source.name}: неверная сигнатура secboot в начале FLS"
+            }
+            check(image.copyOfRange(31644, 31648).contentEquals(expectedMagic)) {
+                "${source.name}: неверная сигнатура приложения в FLS"
+            }
+
+            val output = outputDir.resolve(source.name)
+            source.copyTo(output, overwrite = true)
+            logger.lifecycle("Проверен и подготовлен ${source.name}: ${image.size} байт (лимит $expectedSize)")
+        }
+    }
+}
+
 android {
     namespace = "dev.w801.flasher"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "dev.w801.flasher"
@@ -31,6 +71,8 @@ android {
     buildFeatures {
         viewBinding = true
     }
+
+    sourceSets.getByName("main").assets.srcDir(demoFirmwareAssets)
 }
 
 dependencies {
@@ -45,4 +87,8 @@ dependencies {
 
     // USB-serial (CH340/CH34x, CP210x, FTDI, PL2303, CDC) — JitPack
     implementation("com.github.mik3y:usb-serial-for-android:3.12.0")
+}
+
+tasks.named("preBuild").configure {
+    dependsOn(generateDemoFirmwareAssets)
 }

@@ -72,18 +72,30 @@ class Xmodem1k(
         }
 
         // --- передача данных ---
+        if (totalBytes <= 0L) {
+            abort()
+            return false
+        }
+
         val buf = ByteArray(BLOCK)
         val tailSize = if (crcMode) 2 else 1
         val packet = ByteArray(3 + BLOCK + tailSize)
         packet[0] = W80xProtocol.STX.toByte()
         var sequence = 1
         var acked = 0L
+        var remaining = totalBytes
 
-        while (true) {
-            val n = readFully(input, buf)
-            if (n <= 0) break
+        while (remaining > 0L) {
+            val expected = minOf(BLOCK.toLong(), remaining).toInt()
+            val n = readBlock(input, buf, expected)
+            if (n != expected) {
+                abort()
+                return false
+            }
 
+            // Последний неполный блок дополняется стандартным CPMEOF (0x1A).
             for (i in n until BLOCK) buf[i] = PAD
+            remaining -= n
 
             var retries = 0
             var blockDone = false
@@ -116,6 +128,12 @@ class Xmodem1k(
             sequence = (sequence + 1) and 0xFF
         }
 
+        // Не допускаем тихую передачу файла, который длиннее заявленного размера.
+        if (input.read() != -1) {
+            abort()
+            return false
+        }
+
         // --- конец передачи: EOT -> ACK ---
         var eotRetries = 0
         while (true) {
@@ -129,13 +147,19 @@ class Xmodem1k(
         }
     }
 
-    /** Заполнить буфер целиком (InputStream может отдавать данные порциями). */
-    private fun readFully(input: InputStream, buf: ByteArray): Int {
+    /** Прочитать ровно requested байт; корректно обрабатывает короткие чтения InputStream. */
+    private fun readBlock(input: InputStream, buf: ByteArray, requested: Int): Int {
         var total = 0
-        while (total < buf.size) {
-            val n = input.read(buf, total, buf.size - total)
+        while (total < requested) {
+            val n = input.read(buf, total, requested - total)
             if (n < 0) break
-            total += n
+            if (n == 0) {
+                val one = input.read()
+                if (one < 0) break
+                buf[total++] = one.toByte()
+            } else {
+                total += n
+            }
         }
         return total
     }

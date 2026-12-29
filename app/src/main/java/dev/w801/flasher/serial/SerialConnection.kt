@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
@@ -15,6 +16,8 @@ import com.hoho.android.usbserial.driver.UsbSerialDriver
 import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import java.io.IOException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
 
 /**
@@ -90,7 +93,10 @@ class SerialConnection(private val context: Context) {
     private var readerPaused = false
 
     private var readerThread: Thread? = null
-    private val readerLock = Any()
+    private val readerLock = ReentrantLock()
+    private val readerCondition = readerLock.newCondition()
+    // Сериализует read() монитора с передачей владения портом движкам.
+    private val readerIoLock = Any()
 
     // ------------------------------------------------------------------ поиск устройств
 
@@ -227,7 +233,13 @@ class SerialConnection(private val context: Context) {
     private fun stopReader() {
         running = false
         readerPaused = false
-        synchronized(readerLock) { readerLock.notifyAll() }
+        readerLock.lock()
+        try {
+            readerPaused = false
+            readerCondition.signalAll()
+        } finally {
+            readerLock.unlock()
+        }
         readerThread?.let {
             try {
                 it.join(500)
@@ -240,21 +252,35 @@ class SerialConnection(private val context: Context) {
     private fun readLoop() {
         val buf = ByteArray(4096)
         while (running) {
-            synchronized(readerLock) {
+            readerLock.lock()
+            try {
                 while (readerPaused && running) {
                     try {
-                        readerLock.wait(200)
+                        readerCondition.await(200, TimeUnit.MILLISECONDS)
                     } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
                         return
                     }
                 }
+            } finally {
+                readerLock.unlock()
             }
             if (!running) break
             val p = port ?: break
             try {
-                val n = p.read(buf, 20)
-                if (n > 0) {
-                    listener?.onSerialData(buf.copyOf(n))
+                // Повторно проверяем pause уже под I/O-блокировкой: иначе
+                // поток мог пройти проверку выше и начать read() после того,
+                // как DumpEngine/FlashEngine получили порт.
+                synchronized(readerIoLock) {
+                    if (running && !readerPaused) {
+                        val n = p.read(buf, 20)
+                        if (n > 0) {
+                            // Callback тоже входит в критическую секцию:
+                            // pauseReader() не вернётся, пока последний пакет
+                            // монитора не будет передан владельцу UI.
+                            listener?.onSerialData(buf.copyOf(n))
+                        }
+                    }
                 }
             } catch (e: IOException) {
                 if (running) {
@@ -282,20 +308,60 @@ class SerialConnection(private val context: Context) {
 
     /** Приостановить фоновое чтение (на время прошивки порт читает движок). */
     fun pauseReader() {
-        synchronized(readerLock) { readerPaused = true }
-        // текущий read() вернётся максимум через 20 мс — даём ему закончиться
+        readerLock.lock()
         try {
-            Thread.sleep(60)
-        } catch (_: InterruptedException) {
-            Thread.currentThread().interrupt()
+            readerPaused = true
+        } finally {
+            readerLock.unlock()
         }
+        // Ждём завершения текущего read() и гарантируем, что после
+        // возврата из pauseReader() монитор больше не обращается к порту.
+        synchronized(readerIoLock) { /* barrier */ }
     }
 
     fun resumeReader() {
-        synchronized(readerLock) {
+        readerLock.lock()
+        try {
             readerPaused = false
-            readerLock.notifyAll()
+            readerCondition.signalAll()
+        } finally {
+            readerLock.unlock()
         }
+    }
+
+    // ------------------------------------------------------------------ асинхронное чтение (путь дампа)
+
+    /**
+     * Асинхронный читатель bulk-IN endpoint'а моста для приёма дампа: запросы
+     * UsbRequest стоят в очереди ядра постоянно, поэтому непрерывный поток
+     * DATA-кадров WDMP не зависит от пауз приложения и не теряется в буфере
+     * моста (см. AsyncSerialReader). Требует UsbRequest-API Android 13 (33).
+     *
+     * @return читатель, либо null — на Android до 13, у устройства нет
+     *         bulk-IN endpoint'а или ядро не приняло запросы: вызывающий код
+     *         откатывается на синхронный PortReader.
+     */
+    fun openAsyncReader(onChunk: (ByteArray, Int) -> Unit): AsyncSerialReader? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return null
+        val connection = usbConnection ?: return null
+        val device = currentDevice ?: return null
+        // UsbDevice не имеет getInterfaces(): интерфейсы достаются по индексу
+        // через getInterface(i)/interfaceCount, endpoint'ы — аналогично.
+        val endpoint = (0 until device.interfaceCount).asSequence()
+            .map(device::getInterface)
+            .flatMap { iface ->
+                (0 until iface.endpointCount).asSequence().map(iface::getEndpoint)
+            }
+            .firstOrNull { ep ->
+                ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK &&
+                    ep.direction == UsbConstants.USB_DIR_IN
+            } ?: return null
+        val reader = AsyncSerialReader(connection, endpoint, onChunk)
+        if (!reader.start()) {
+            reader.close()
+            return null
+        }
+        return reader
     }
 
     // ------------------------------------------------------------------ операции с портом
