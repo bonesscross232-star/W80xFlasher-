@@ -7,12 +7,15 @@ import com.hoho.android.usbserial.driver.UsbSerialPort
  * данные, пришедшие сверх одного запрошенного байта, не теряются —
  * это важно для XMODEM (за ответом могут следовать 'C' и пр.).
  *
- * Используется движком прошивки, пока фоновый поток чтения монитора приостановлен.
+ * Используется движком прошивки, пока фоновый поток чтения монитора
+ * приостановлен; для приёма дампа — запасной синхронный источник,
+ * когда недоступен асинхронный AsyncSerialReader (Android до 13 или
+ * мост без bulk-IN endpoint'а).
  */
 class PortReader(
     private val port: UsbSerialPort,
     private val onRead: ((ByteArray, Int) -> Unit)? = null
-) {
+) : ByteSource {
 
     private val buf = ByteArray(4096)
     private var pos = 0
@@ -23,7 +26,7 @@ class PortReader(
      * @param timeoutMs сколько ждать данных.
      * @return 0..255 или -1, если за таймаут ничего не пришло.
      */
-    fun readByte(timeoutMs: Int): Int {
+    override fun readByte(timeoutMs: Int): Int {
         if (pos >= len) {
             pos = 0
             len = port.read(buf, timeoutMs)
