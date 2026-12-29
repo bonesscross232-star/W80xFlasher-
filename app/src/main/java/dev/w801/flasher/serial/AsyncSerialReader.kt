@@ -3,6 +3,8 @@ package dev.w801.flasher.serial
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbRequest
+import android.os.Build
+import androidx.annotation.RequiresApi
 import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -40,14 +42,17 @@ interface ByteSource {
  * порции складываются в очередь чанков для потребителя; readByte совместим
  * с PortReader.
  *
- * Использует public-UsbRequest-API уровня 33+ (initialize(connection,
- * endpoint) + queue(ByteBuffer)); на более старых Android вызывающий код
+ * Использует public-UsbRequest-API Android 13 (initialize(connection,
+ * endpoint) + queue(ByteBuffer)), поэтому класс помечен @RequiresApi и
+ * создаваться должен только после проверки SDK_INT (см.
+ * SerialConnection.openAsyncReader): на более старых Android вызывающий код
  * получает null и откатывается на синхронный PortReader.
  *
  * Пока читатель открыт, никто другой не должен читать порт (монитор
  * приостановлен, синхронные read() не вызываются); запись в OUT-endpoint
  * конфликтом не является.
  */
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
 class AsyncSerialReader(
     private val connection: UsbDeviceConnection,
     private val endpoint: UsbEndpoint,
@@ -55,9 +60,6 @@ class AsyncSerialReader(
 ) : ByteSource {
 
     companion object {
-        /** Public-UsbRequest-API (initialize(connection, endpoint) + queue(ByteBuffer)) существует с уровня 33. */
-        const val MIN_API = 33
-
         /** Запросов в очереди ядра: пока один перезаправляется, остальные продолжают принимать. */
         private const val REQUEST_COUNT = 4
 
@@ -82,11 +84,12 @@ class AsyncSerialReader(
 
     /**
      * Поставить запросы в очередь ядра и запустить поток-обработчик.
-     * @return false — ядро не приняло запросы; вызывающий код должен
-     *         закрыть читатель и откатиться на синхронный PortReader.
+     * @return false — Android до 13 либо ядро не приняло запросы; вызывающий
+     *         код должен закрыть читатель и откатиться на синхронный PortReader.
      */
     fun start(): Boolean {
         if (running) return true
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return false
         running = true
         try {
             for (i in requests.indices) {
