@@ -21,6 +21,7 @@
     <string name="invert_rts_switch">Инвертировать RTS (если сброс не срабатывает)</string>
     <string name="btn_test">Тест связи</string>
     <string name="btn_flash">Прошить</string>
+    <string name="btn_full_erase">Полное стирание Flash</string>
 
     <!-- Прогресс -->
     <string name="progress_title">Прошивание</string>

@@ -286,6 +286,26 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         }
     }
 
+    /** Полное стирание Flash отдельной операцией, без выбора файла прошивки. */
+    fun fullErase() {
+        if (serial.port == null) {
+            userMessage.value = "Сначала подключитесь к плате"
+            return
+        }
+        if (flashJob?.isActive == true) return
+        if (dumpJob?.isActive == true) {
+            userMessage.value = "Дождитесь окончания приёма дампа"
+            return
+        }
+        val b = board.value ?: Boards.W801
+        startEngine { engine ->
+            logFlash("=== FULL ERASE: ${b.displayName} — ${b.chipLine} ===")
+            logFlash("Размер Flash: ${formatSize(b.flashBytes)}")
+            logFlash("Автоматическое стирание перед прошивкой не используется.")
+            engine.fullErase(b.eraseCmd)
+        }
+    }
+
     private fun openStream(f: SelectedFile): () -> InputStream = {
         if (f.assetName != null) {
             getApplication<Application>().assets.open(f.assetName)

@@ -215,7 +215,23 @@ class MainActivity : AppCompatActivity() {
 
         card.btnTest.setOnClickListener { model.testConnection() }
         card.btnFlash.setOnClickListener { model.flash() }
+        card.btnFullErase.setOnClickListener { showFullEraseConfirmation() }
         card.btnLoadDemoFirmware.setOnClickListener { model.loadDemoFirmware() }
+    }
+
+    private fun showFullEraseConfirmation() {
+        val b = model.board.value ?: Boards.W801
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Полное стирание Flash?")
+            .setMessage(
+                "Будут стёрты все ${b.flashLabel} памяти платы ${b.displayName}: " +
+                    "secboot, прошивка, настройки и пользовательские данные. " +
+                    "Первичный ROM-загрузчик не стирается. " +
+                    "Резервная копия автоматически не создаётся — сохраните нужные данные заранее."
+            )
+            .setNegativeButton("Отмена", null)
+            .setPositiveButton("Стереть") { _, _ -> model.fullErase() }
+            .show()
     }
 
     // ------------------------------------------------------------------ карточка монитора
@@ -498,6 +514,7 @@ class MainActivity : AppCompatActivity() {
         // во время прошивания или приёма дампа операции исключают друг друга
         flash.btnFlash.isEnabled = connected && !running && !dumping && model.selectedFile.value != null
         flash.btnTest.isEnabled = connected && !running && !dumping
+        flash.btnFullErase.isEnabled = connected && !running && !dumping
         flash.btnConnect.isEnabled = !running && !dumping
         flash.btnPickFile.isEnabled = !running && !dumping
         flash.btnLoadDemoFirmware.isEnabled = !running && !dumping

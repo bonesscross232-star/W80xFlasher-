@@ -215,6 +215,14 @@
                         android:layout_weight="1"
                         android:text="@string/btn_flash" />
                 </LinearLayout>
+
+                <Button
+                    android:id="@+id/btn_full_erase"
+                    style="?attr/materialButtonOutlinedStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/btn_full_erase" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
