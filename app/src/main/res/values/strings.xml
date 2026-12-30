@@ -11,8 +11,13 @@
     <string name="status_disconnected">Не подключено</string>
     <string name="status_connecting">Подключение…</string>
 
-    <!-- Прошивка -->
-    <string name="firmware_title">Прошивка</string>
+    <!-- Второй блок: выбор действия по нажатию на заголовок -->
+    <string name="firmware_mode_flash">Прошивка</string>
+    <string name="firmware_mode_erase">Стирание</string>
+    <string name="firmware_mode_read">Чтение (в будущем)</string>
+    <string name="firmware_mode_hint">Нажмите на название блока, чтобы сменить действие</string>
+
+    <!-- Режим «Прошивка» -->
     <string name="board_label">Плата</string>
     <string name="btn_pick_file">Выбрать файл…</string>
     <string name="file_not_selected">Файл не выбран</string>
@@ -21,18 +26,27 @@
     <string name="invert_rts_switch">Инвертировать RTS (если сброс не срабатывает)</string>
     <string name="btn_test">Тест связи</string>
     <string name="btn_flash">Прошить</string>
-    <string name="btn_full_erase">Полное стирание Flash</string>
 
-    <!-- Прогресс -->
-    <string name="progress_title">Прошивание</string>
+    <!-- Режим «Стирание» -->
+    <string name="btn_full_erase">Полное стирание Flash</string>
+    <string name="erase_info">Плата: %1$s (%2$s Flash). Полное стирание удаляет всё содержимое: secboot, прошивку и пользовательские данные. Первичный ROM-загрузчик не стирается.</string>
+
+    <!-- Режим «Чтение» -->
+    <string name="read_info">Чтение Flash (дамп в файл) — в разработке и появится в будущих версиях приложения.</string>
+    <string name="btn_read_flash">Прочитать Flash (скоро)</string>
+
+    <!-- Статус -->
+    <string name="progress_title">Статус</string>
     <string name="step_idle">Готов к работе</string>
 
-    <!-- LED -->
-    <string name="led_title">Светодиоды платы (демо)</string>
+    <!-- Первичное программирование -->
+    <string name="first_boot_title">Первичное программирование</string>
     <string name="led_col_led">LED</string>
     <string name="led_col_pin">Пин</string>
     <string name="led_col_func">Функция</string>
-    <string name="btn_load_demo_firmware">Загрузить тестовую прошивку</string>
+    <string name="btn_load_demo_firmware">Загрузить прошивку-мигалку (демо)</string>
+    <string name="btn_write_secboot">Записать/восстановить secboot</string>
+    <string name="secboot_erase_warning">Перед записью secboot отключите автоматическое стирание («Стереть флеш перед прошивкой»), иначе secboot опять удалится.</string>
 
     <!-- Монитор -->
     <string name="monitor_hint">Отправить в порт</string>
