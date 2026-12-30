@@ -11,6 +11,7 @@ import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.PopupMenu
 import android.widget.Spinner
 import android.widget.TableRow
 import android.widget.TextView
@@ -129,6 +130,26 @@ class MainActivity : AppCompatActivity() {
     private fun setupConnectionCard() {
         val card = binding.screenFlash
 
+        // выбор платы: от неё зависят лимит файла, кадр стирания и таблица LED.
+        // Перенесён из блока прошивки — теперь первый пункт блока «Подключение».
+        val boardLabels = Boards.ALL.map { it.displayName }
+        val boardAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, boardLabels)
+        boardAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        card.spinnerBoard.adapter = boardAdapter
+        val boardIdx = Boards.ALL.indexOfFirst { it.id == (model.board.value?.id ?: Boards.W801.id) }
+        card.spinnerBoard.setSelection(if (boardIdx >= 0) boardIdx else 0)
+        card.spinnerBoard.onItemSelectedListener =
+            object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: AdapterView<*>?, view: View?, position: Int, id: Long
+                ) {
+                    val b = Boards.ALL.getOrNull(position) ?: return
+                    if (b.id != model.board.value?.id) model.selectBoard(b.id)
+                }
+
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+
         // скорость порта монитора
         setupIntSpinner(
             card.spinnerPortBaud,
@@ -166,29 +187,13 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ------------------------------------------------------------------ карточка прошивки
+    // ------------------------------------------------------------------ карточка действий: прошивка / стирание / чтение
 
     private fun setupFlashCard() {
         val card = binding.screenFlash
 
-        // выбор платы: от неё зависят лимит файла, кадр стирания и таблица LED
-        val boardLabels = Boards.ALL.map { it.displayName }
-        val boardAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_item, boardLabels)
-        boardAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        card.spinnerBoard.adapter = boardAdapter
-        val boardIdx = Boards.ALL.indexOfFirst { it.id == (model.board.value?.id ?: Boards.W801.id) }
-        card.spinnerBoard.setSelection(if (boardIdx >= 0) boardIdx else 0)
-        card.spinnerBoard.onItemSelectedListener =
-            object : AdapterView.OnItemSelectedListener {
-                override fun onItemSelected(
-                    parent: AdapterView<*>?, view: View?, position: Int, id: Long
-                ) {
-                    val b = Boards.ALL.getOrNull(position) ?: return
-                    if (b.id != model.board.value?.id) model.selectBoard(b.id)
-                }
-
-                override fun onNothingSelected(parent: AdapterView<*>?) {}
-            }
+        // заголовок блока интерактивный: нажатие открывает меню выбора действия
+        card.textFirmwareMode.setOnClickListener { anchor -> showFirmwareModeMenu(anchor) }
 
         card.btnPickFile.setOnClickListener {
             try {
@@ -217,6 +222,46 @@ class MainActivity : AppCompatActivity() {
         card.btnFlash.setOnClickListener { model.flash() }
         card.btnFullErase.setOnClickListener { showFullEraseConfirmation() }
         card.btnLoadDemoFirmware.setOnClickListener { model.loadDemoFirmware() }
+        card.btnWriteSecboot.setOnClickListener { showSecbootConfirmation() }
+        // чтение — в будущем: кнопка-заглушка всегда неактивна
+        card.btnReadFlash.isEnabled = false
+    }
+
+    /** Меню выбора действия по нажатию на заголовок второго блока. */
+    private fun showFirmwareModeMenu(anchor: View) {
+        val popup = PopupMenu(this, anchor)
+        popup.menuInflater.inflate(R.menu.menu_firmware_mode, popup.menu)
+        val current = model.firmwareMode.value ?: FirmwareMode.FLASH
+        val currentId = when (current) {
+            FirmwareMode.ERASE -> R.id.mode_erase
+            FirmwareMode.READ -> R.id.mode_read
+            else -> R.id.mode_flash
+        }
+        popup.menu.findItem(currentId).isChecked = true
+        popup.setOnMenuItemClickListener { item ->
+            val mode = when (item.itemId) {
+                R.id.mode_erase -> FirmwareMode.ERASE
+                R.id.mode_read -> FirmwareMode.READ
+                else -> FirmwareMode.FLASH
+            }
+            model.setFirmwareMode(mode)
+            true
+        }
+        popup.show()
+    }
+
+    /** Показать содержимое второго блока по выбранному действию. */
+    private fun renderFirmwareMode(mode: FirmwareMode) {
+        val flash = binding.screenFlash
+        flash.textFirmwareMode.text = when (mode) {
+            FirmwareMode.ERASE -> getString(R.string.firmware_mode_erase)
+            FirmwareMode.READ -> getString(R.string.firmware_mode_read)
+            else -> getString(R.string.firmware_mode_flash)
+        }
+        flash.layoutModeFlash.isVisible = mode == FirmwareMode.FLASH
+        flash.layoutModeErase.isVisible = mode == FirmwareMode.ERASE
+        flash.layoutModeRead.isVisible = mode == FirmwareMode.READ
+        updateButtons()
     }
 
     private fun showFullEraseConfirmation() {
@@ -224,7 +269,7 @@ class MainActivity : AppCompatActivity() {
         android.app.AlertDialog.Builder(this)
             .setTitle("Полное стирание Flash?")
             .setMessage(
-                "Будут стёрты все ${b.flashLabel} памяти платы ${b.displayName}: " +
+                "Будут стерты все ${b.flashLabel} памяти платы ${b.displayName}: " +
                     "secboot, прошивка, настройки и пользовательские данные. " +
                     "Первичный ROM-загрузчик не стирается. " +
                     "Резервная копия автоматически не создаётся — сохраните нужные данные заранее."
@@ -232,6 +277,42 @@ class MainActivity : AppCompatActivity() {
             .setNegativeButton("Отмена", null)
             .setPositiveButton("Стереть") { _, _ -> model.fullErase() }
             .show()
+    }
+
+    /**
+     * Запись/восстановление secboot. Если включено автоматическое стирание —
+     * сначала предупреждение: его нужно отключить, иначе secboot опять удалится
+     * (диалог может отключить сам и продолжить).
+     */
+    private fun showSecbootConfirmation() {
+        val b = model.board.value ?: Boards.W801
+        if (model.eraseBeforeFlash) {
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Автоматическое стирание включено")
+                .setMessage(
+                    "Перед записью secboot отключите автоматическое стирание " +
+                        "(«${getString(R.string.erase_switch)}»), иначе secboot опять удалится.\n\n" +
+                        "Плата: ${b.displayName}. Образ: ${model.secbootAssetName()}."
+                )
+                .setPositiveButton("Отключить стирание и записать") { _, _ ->
+                    model.setEraseBeforeFlash(false)
+                    binding.screenFlash.switchErase.isChecked = false
+                    model.writeSecboot()
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
+        } else {
+            android.app.AlertDialog.Builder(this)
+                .setTitle("Записать/восстановить secboot?")
+                .setMessage(
+                    "Плата: ${b.displayName}.\nОбраз: ${model.secbootAssetName()}.\n\n" +
+                        "secboot будет записан во Flash по адресу 0x8002000. " +
+                        "Стирание не выполняется — остальное содержимое Flash не затрагивается."
+                )
+                .setPositiveButton("Записать") { _, _ -> model.writeSecboot() }
+                .setNegativeButton("Отмена", null)
+                .show()
+        }
     }
 
     // ------------------------------------------------------------------ карточка монитора
@@ -284,7 +365,12 @@ class MainActivity : AppCompatActivity() {
         val flash = binding.screenFlash
         val mon = binding.screenMonitor
 
-        model.board.observe(this) { b -> renderLeds(b) }
+        model.board.observe(this) { b ->
+            renderLeds(b)
+            flash.textEraseInfo.text = getString(R.string.erase_info, b.displayName, b.flashLabel)
+        }
+
+        model.firmwareMode.observe(this) { mode -> renderFirmwareMode(mode) }
 
         model.devices.observe(this) { items ->
             val labels = if (items.isEmpty()) {
@@ -518,6 +604,8 @@ class MainActivity : AppCompatActivity() {
         flash.btnConnect.isEnabled = !running && !dumping
         flash.btnPickFile.isEnabled = !running && !dumping
         flash.btnLoadDemoFirmware.isEnabled = !running && !dumping
+        flash.btnWriteSecboot.isEnabled = connected && !running && !dumping
+        flash.btnReadFlash.isEnabled = false
         flash.spinnerBoard.isEnabled = !running && !dumping
         mon.btnSend.isEnabled = connected && !running && !dumping
         mon.btnRtsReset.isEnabled = connected && !running && !dumping
