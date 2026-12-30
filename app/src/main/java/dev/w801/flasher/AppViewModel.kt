@@ -27,6 +27,13 @@ import java.util.Date
 import java.util.Locale
 
 /**
+ * Действие второго блока вкладки «Прошивка»: заголовок блока интерактивный,
+ * нажатие открывает меню выбора. Прошивка — уже реализована; стирание —
+ * самостоятельное полное стирание Flash; чтение — в будущем.
+ */
+enum class FirmwareMode { FLASH, ERASE, READ }
+
+/**
  * Общая ViewModel: владеет USB-соединением, логом монитора, настройками и
  * задачами прошивки и приёма дампа (переживает поворот экрана).
  */
@@ -39,6 +46,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         private const val PREFS = "w801flasher"
         private const val MAX_MONITOR_LOG = 64 * 1024        // символов
         private const val MAX_FLASH_LOG = 32 * 1024          // символов
+
+        private fun firmwareModeFromPrefs(s: String?): FirmwareMode =
+            FirmwareMode.values().firstOrNull { it.name == s } ?: FirmwareMode.FLASH
     }
 
     val serial = SerialConnection(app)
@@ -46,6 +56,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
 
     /** Выбранная плата (W801/W806) — определяет лимит файла, кадр стирания и LED-таблицу. */
     val board = MutableLiveData(Boards.byId(prefs.getString("board", null)))
+
+    /** Выбранное действие второго блока вкладки «Прошивка» (сохраняется между запусками). */
+    val firmwareMode = MutableLiveData(firmwareModeFromPrefs(prefs.getString("fw_mode", null)))
 
     val devices = MutableLiveData<List<DeviceItem>>(emptyList())
     val serialState = MutableLiveData<SerialConnection.State>(SerialConnection.State.Disconnected)
@@ -119,6 +132,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         invertRts = value
         serial.rtsInverted = value
         prefs.edit().putBoolean("invert_rts", value).apply()
+    }
+
+    /** Сменить действие второго блока (по нажатию на заголовок); сохраняется в настройках. */
+    fun setFirmwareMode(mode: FirmwareMode) {
+        if (firmwareMode.value == mode) return
+        prefs.edit().putString("fw_mode", mode.name).apply()
+        firmwareMode.value = mode
     }
 
     fun selectBoard(id: String) {
@@ -225,7 +245,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         } catch (_: Exception) {
         }
         if (size <= 0L) {
-            userMessage.value = "Не удалось прочитать файл «$name» (пустой или недоступен)"
+            userMessage.value = "Не удалось прочитать файл «$name» (пустой или недоступный)"
             return
         }
         val limit = (board.value ?: Boards.W801).flashBytes
@@ -303,6 +323,84 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             logFlash("Размер Flash: ${formatSize(b.flashBytes)}")
             logFlash("Автоматическое стирание перед прошивкой не используется.")
             engine.fullErase(b.eraseCmd)
+        }
+    }
+
+    // ------------------------------------------------------------ первичное программирование: secboot
+
+    /** Имя встроенного образа secboot для выбранной платы (assets/first_boot). */
+    fun secbootAssetName(): String = when ((board.value ?: Boards.W801).id) {
+        Boards.W806.id -> "first_boot/W806_secboot.img"
+        else -> "first_boot/w800_secboot.img"
+    }
+
+    /**
+     * Записать/восстановить secboot из встроенного образа выбранной платы
+     * (assets/first_boot). Обычный путь прошивки (XMODEM-1K) без выбора файла:
+     * образ — один sub-image с заголовком 9FFFFFA0, записывается в Flash
+     * по адресу 0x8002000. Стирание берётся по настройке «Стереть флеш перед
+     * прошивкой»; перед вызовом UI предупреждает, что стирание нужно отключить
+     * (иначе secboot опять удалится) и предлагает отключить его сразу.
+     */
+    fun writeSecboot() {
+        if (serial.port == null) {
+            userMessage.value = "Сначала подключитесь к плате"
+            return
+        }
+        if (flashJob?.isActive == true) return
+        if (dumpJob?.isActive == true) {
+            userMessage.value = "Дождитесь окончания приёма дампа"
+            return
+        }
+        val b = board.value ?: Boards.W801
+        val assetName = secbootAssetName()
+        val size = try {
+            assetImageSize(assetName)
+        } catch (e: Exception) {
+            userMessage.value = "Не удалось открыть образ secboot ($assetName): ${e.message}"
+            return
+        }
+        startEngine { engine ->
+            logFlash("=== Первичное программирование: secboot ===")
+            logFlash("Плата: ${b.displayName} — ${b.chipLine}")
+            logFlash("Образ: $assetName (${formatSize(size)}); запись в Flash по адресу 0x8002000")
+            logFlash(
+                "Автоматическое стирание: ${if (eraseBeforeFlash) "включено — secboot может быть стёрт перед записью" else "выключено"}"
+            )
+            engine.flashFile(
+                { getApplication<Application>().assets.open(assetName) },
+                size,
+                eraseBeforeFlash,
+                flashBaud,
+                b.eraseCmd
+            )
+        }
+    }
+
+    /** Размер встроенного образа с проверкой сигнатуры 9F FF FF A0 (как у демо-образа). */
+    private fun assetImageSize(assetName: String): Long {
+        getApplication<Application>().assets.open(assetName).use { input ->
+            val header = ByteArray(4)
+            var headerRead = 0
+            while (headerRead < header.size) {
+                val n = input.read(header, headerRead, header.size - headerRead)
+                if (n < 0) break
+                headerRead += n
+            }
+            if (headerRead != 4 ||
+                header[0] != 0x9F.toByte() || header[1] != 0xFF.toByte() ||
+                header[2] != 0xFF.toByte() || header[3] != 0xA0.toByte()
+            ) {
+                throw IOException("Неверная сигнатура образа")
+            }
+            var count = headerRead.toLong()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                count += n
+            }
+            return count
         }
     }
 
