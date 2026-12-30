@@ -6,7 +6,7 @@
 #  - AGP 8.6.1 требует Gradle 8.7 и JDK 17.
 #  - Демо-прошивки собираются из исходников в CI, а не распаковываются
 #    из заранее закодированного GZIP-архива.
-#  - Debug-APK подписан debug-ключом; release-APK пока не подписан.
+#  - Debug-APK подписан debug-ключом; release-APK подписывается постоянным ключом из GitHub Secrets, если секреты настроены.
 name: Build APK
 
 on:
@@ -47,7 +47,24 @@ jobs:
       - name: Собрать тестовые прошивки W801 и W806
         run: bash firmware/tools/build_demo.sh
 
+      - name: Подготовить ключ подписи Release
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ]; then
+            echo "Keystore secret отсутствует; Release будет собран без подписи."
+          else
+            KEYSTORE_PATH="$RUNNER_TEMP/upload-keystore.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE_PATH"
+            test -s "$KEYSTORE_PATH"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          fi
+
       - name: Сборка APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: gradle assembleDebug assembleRelease --stacktrace
 
       - name: Загрузить APK в Artifacts
