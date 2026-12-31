@@ -1,0 +1,61 @@
+        wm_log_error("Flash info query failed: %d", ret);
+        goto finished;
+    }
+
+    if (info.flash_size == 0U) {
+        wm_log_error("Flash reports zero capacity");
+        goto finished;
+    }
+
+    wm_log_info("Flash capacity: %u bytes", (unsigned int)info.flash_size);
+    wm_log_info("Sector size: %u bytes; page size: %u bytes",
+                (unsigned int)info.sector_size, (unsigned int)info.page_size);
+    wm_log_info("Starting sequential read from offset 0x00000000");
+
+    while (offset < info.flash_size) {
+        uint32_t remaining = info.flash_size - offset;
+        uint32_t chunk_length = (remaining > READ_BLOCK_SIZE)
+                                    ? READ_BLOCK_SIZE
+                                    : remaining;
+
+        ret = wm_drv_flash_read(flash, offset, s_read_buffer, chunk_length);
+        if (ret != WM_ERR_SUCCESS) {
+            wm_log_error("READ_FAILED offset=0x%08X length=%u error=%d",
+                         (unsigned int)offset,
+                         (unsigned int)chunk_length, ret);
+            goto finished;
+        }
+
+        crc = crc32_update(crc, s_read_buffer, chunk_length);
+        offset += chunk_length;
+
+        if (offset >= next_progress || offset == info.flash_size) {
+            wm_log_info("READ_PROGRESS: %u/%u bytes (%u%%), prefix CRC32=0x%08X",
+                        (unsigned int)offset,
+                        (unsigned int)info.flash_size,
+                        (unsigned int)((offset * 100U) / info.flash_size),
+                        (unsigned int)(crc ^ 0xFFFFFFFFU));
+
+            while (next_progress <= offset &&
+                   next_progress <= (UINT32_MAX - PROGRESS_INTERVAL)) {
+                next_progress += PROGRESS_INTERVAL;
+            }
+        }
+    }
+
+    wm_log_info("TOTAL_BYTES_READ: %u", (unsigned int)offset);
+    wm_log_info("FULL_FLASH_CRC32: 0x%08X",
+                (unsigned int)(crc ^ 0xFFFFFFFFU));
+    wm_log_info("FULL_FLASH_READ_OK");
+
+    if (s_uart0 != NULL) {
+        command_loop(flash, &info);
+    }
+
+finished:
+    while (1) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+    }
+
+    return 0;
+}
