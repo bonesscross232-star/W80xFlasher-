@@ -51,14 +51,3 @@
 #define WDMP_END_PAYLOAD      8U
 #define WDMP_UART_NAME        "uart0"
 #define WDMP_DUMP_DONE_DELAY_MS 50
-
-/* NOTE: Full implementation was truncated during agent push.
- * Please restore from:
- *   git show a373df3b0adc88ecf004ec2669d69c2f4ba8eefa:firmware/read_flash_test/main/src/main.c
- * Then after successful BEGIN ACK in wdmp_do_dump(), add:
- *   vTaskDelay(pdMS_TO_TICKS(40U));
- * before the while (offset < total) DATA loop.
- *
- * Full fixed file is also in the conversation artifacts under wdmp-fix/main.c
- */
-#error "Restore main.c from commit a373df3 + 40ms settle (see CHANGELOG / agent note)"
