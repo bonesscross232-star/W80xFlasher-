@@ -221,21 +221,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         }
         try {
             val app = getApplication<Application>()
-            var header: ImageHeader? = null
-            var actualSize = 0L
-            app.assets.open(assetName).use { input ->
-                header = parseImageHeader(input)
-                actualSize = (header?.payloadLen ?: 0L) + 64L
-                val buffer = ByteArray(8192)
-                while (true) {
-                    val n = input.read(buffer)
-                    if (n < 0) break
-                    actualSize += n
-                }
-            }
-            if (header == null || !header!!.isBoot) {
+            val structure = app.assets.open(assetName).use { scanImageSections(it) }
+            val header = structure.firstHeader
+            if (header == null || !header.isBoot) {
                 throw IOException("Неверный заголовок демо-образа (ожидался загрузчик 9FFFFFA0)")
             }
+            if (structure.truncated) {
+                throw IOException("демо-образ повреждён: секция обрезана")
+            }
+            if (structure.trailing != 0L) {
+                throw IOException(
+                    "демо-образ повреждён: за секциями ещё ${structure.trailing} байт — " +
+                        "загрузчик такой образ не примет"
+                )
+            }
+            val actualSize = structure.readTotal
             if (actualSize !in 40_000L..b.flashBytes) {
                 throw IOException(
                     "Недопустимый размер образа: $actualSize байт. Для ${b.displayName} допустимо 40000..${b.flashBytes} байт"
@@ -251,7 +251,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             )
             userMessage.value = "Загружен встроенный демо-образ для ${b.displayName}"
         } catch (e: Exception) {
-            userMessage.value = "Не удалось загрузить демо-прошивку: ${e.message}"
+            userMessage.value = "Не удалось загрузить демо-прошивку: ${e.message}. " +
+                "Если APK собран без встроенных образов (локальная сборка без firmware/prebuilt/*.b64) — " +
+                "соберите образы firmware/tools/build_blinky.sh или возьмите APK из CI"
         }
     }
 
@@ -280,15 +282,28 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
                 "Файл «$name» (${formatSize(size)}) больше флеш-памяти платы (${(board.value ?: Boards.W801).flashLabel})"
             return
         }
-        val header = try {
-            resolver.openInputStream(uri)?.use { parseImageHeader(it) }
+        val structure = try {
+            resolver.openInputStream(uri)?.use { scanImageSections(it) }
         } catch (_: Exception) {
             null
         }
+        val header = structure?.firstHeader
         selectedFile.value = SelectedFile(uri, name, size, imageHeader = header)
         val notices = ArrayList<String>()
         if (size < 16 * 1024) {
             notices.add("файл меньше 16 КБ — убедитесь, что это образ прошивки")
+        }
+        if (structure != null && structure.sections > 0) {
+            if (structure.truncated) {
+                notices.add("составной образ обрезан посреди секции — плата его не примет")
+            }
+            if (structure.trailing > 0) {
+                notices.add(
+                    "за ${structure.sections} секци${if (structure.sections == 1) "ей" else "ями"} " +
+                        "ещё ${formatSize(structure.trailing)} посторонних данных — загрузчик, " +
+                        "скорее всего, отклонит образ"
+                )
+            }
         }
         if (header != null) {
             val b = board.value ?: Boards.W801
@@ -454,34 +469,61 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     /** Ожидаемый адрес приложения выбранной платы (раздел app таблицы разделов). */
     fun expectedAppAddr(): Long = (board.value ?: Boards.W801).appFlashAddr
 
+    /** Сводка структуры составного образа .fls (цепочка секций с заголовками 9FFFFFA0). */
+    private data class FlsStructure(
+        val firstHeader: ImageHeader?,
+        val sections: Int,
+        /** Байты за концом последней распознанной секции (мусор/дополнение). */
+        val trailing: Long,
+        /** Секция обрезана — поток закончился внутри payload. */
+        val truncated: Boolean,
+        val readTotal: Long
+    )
+
     /**
-     * Разбор 64-байтового заголовка образа W80x (магия 9F FF FF A0).
-     * Возвращает null, если файл короче 64 байт или магия не совпала.
+     * Пройти весь образ по цепочке секций: [64-байтовый заголовок][payload]…
+     * Останавливается на первом заголовке без магии или на конце потока.
      */
-    private fun parseImageHeader(input: InputStream): ImageHeader? {
-        val h = ByteArray(64)
-        var read = 0
-        while (read < h.size) {
-            val n = input.read(h, read, h.size - read)
-            if (n < 0) break
-            read += n
+    private fun scanImageSections(input: InputStream): FlsStructure {
+        var readTotal = 0L
+        var sectionEnd = 0L
+        var sections = 0
+        var truncated = false
+        var firstHeader: ImageHeader? = null
+        val hdr = ByteArray(64)
+        val skip = ByteArray(8192)
+        while (true) {
+            var got = 0
+            while (got < 64) {
+                val n = input.read(hdr, got, 64 - got)
+                if (n < 0) break
+                got += n
+            }
+            readTotal += got
+            if (got < 64) break
+            if (hdr[0] != 0x9F.toByte() || hdr[1] != 0xFF.toByte() ||
+                hdr[2] != 0xFF.toByte() || hdr[3] != 0xA0.toByte()
+            ) break
+            fun u16(o: Int) = ((hdr[o].toInt() and 0xFF) or ((hdr[o + 1].toInt() and 0xFF) shl 8))
+            fun u32(o: Int): Long {
+                var v = 0L
+                for (k in 0..3) v = (v shl 8) or (hdr[o + 3 - k].toLong() and 0xFF)
+                return v
+            }
+            val h = ImageHeader(type = u16(4), flashAddr = u32(0x10), payloadLen = u32(0x0c))
+            if (firstHeader == null) firstHeader = h
+            sections++
+            sectionEnd += 64L + h.payloadLen
+            var left = h.payloadLen
+            while (left > 0) {
+                val n = input.read(skip, 0, left.coerceAtMost(skip.size.toLong()).toInt())
+                if (n < 0) { truncated = true; break }
+                left -= n
+                readTotal += n
+            }
+            if (truncated) break
         }
-        if (read < 64 ||
-            h[0] != 0x9F.toByte() || h[1] != 0xFF.toByte() ||
-            h[2] != 0xFF.toByte() || h[3] != 0xA0.toByte()
-        ) {
-            return null
-        }
-        fun u16(o: Int) = ((h[o].toInt() and 0xFF) or ((h[o + 1].toInt() and 0xFF) shl 8))
-        // все поля заголовка хранятся little-endian — так пакует bin2img.py из
-        // wm_iot_sdk (struct.pack('<I', ...)); старый формат Secboot V0.6 использует
-        // ту же раскладку (проверено на W80xDemo-app-w800.img: flash 0x080D0000)
-        fun u32(o: Int): Long {
-            var v = 0L
-            for (k in 0..3) v = (v shl 8) or (h[o + 3 - k].toLong() and 0xFF)
-            return v
-        }
-        return ImageHeader(type = u16(4), flashAddr = u32(0x10), payloadLen = u32(0x0c))
+        return FlsStructure(firstHeader, sections, readTotal - sectionEnd, truncated, readTotal)
     }
 
     /** Размер встроенного образа с проверкой сигнатуры 9F FF FF A0 (как у демо-образа). */
@@ -673,7 +715,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         val clean = StringBuilder(decoded.length)
         for (ch in decoded) {
             clean.append(
-                if (ch == '\n' || ch == '\t' || (ch in ' ' .. '~') || ch >= '\u00A0') ch else '·'
+                if (ch == '\n' || ch == '\t' || (ch in ' ' .. '~') || ch >= ' ') ch else '·'
             )
         }
         appendMonitor(clean.toString())

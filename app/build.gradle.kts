@@ -19,6 +19,12 @@ plugins {
  * (алгоритм из tools/wm/bin2img.py SDK: crc32(data) ^ 0xFFFFFFFF, поля
  * little-endian). Файл, не прошедший проверку, останавливает сборку —
  * в APK не попадёт битый образ.
+ *
+ * Локальная debug-сборка БЕЗ окружения WM IoT SDK: файлов *.b64 нет — задача
+ * пропускается с предупреждением, APK собирается, но без встроенных образов
+ * (кнопки «Загрузить демо» и «Первичное программирование» предупредят сами).
+ * Требовать образы обязательно (как в CI) — свойство
+ * -PfirmwareAssetsRequired=true.
  */
 
 val firmwareAssets = layout.buildDirectory.dir("generated/firmwareAssets")
@@ -33,11 +39,38 @@ val demoFirmwareB64s = mapOf(
     "W806" to rootProject.file("firmware/prebuilt/w80x_blinky_W806.fls.b64")
 )
 
+val allFirmwareB64 = listOf(bootloaderB64) + partitionTableB64s.values + demoFirmwareB64s.values
+val firmwareAssetsAvailable = allFirmwareB64.all { it.isFile }
+val firmwareAssetsRequired = providers.gradleProperty("firmwareAssetsRequired")
+    .map { it.equals("true", ignoreCase = true) }
+    .orElse(providers.environmentVariable("FIRMWARE_ASSETS_REQUIRED").map { it.equals("true", ignoreCase = true) }.orElse(false))
+    .get()
+
 val generateFirmwareAssets by tasks.registering {
     inputs.files(bootloaderB64, partitionTableB64s.values, demoFirmwareB64s.values)
     outputs.dir(firmwareAssets)
 
     doLast {
+        if (!firmwareAssetsAvailable) {
+            val missing = allFirmwareB64.filter { !it.isFile }.joinToString(", ") { it.path }
+            if (firmwareAssetsRequired) {
+                throw GradleException(
+                    "Отсутствуют встроенные образы ($missing) — сначала соберите их: " +
+                        "firmware/tools/build_blinky.sh (окружение WM IoT SDK, см. firmware/w80x_blinky/README.md) " +
+                        "или CI workflow build-apk.yml"
+                )
+            }
+            logger.warn(
+                "ВНИМАНИЕ: встроенные образы отсутствуют ($missing) — APK собирается БЕЗ них. " +
+                    "Кнопки «Загрузить демо-прошивку» и «Первичное программирование» работать не будут. " +
+                    "Соберите образы (firmware/tools/build_blinky.sh) или возьмите APK из CI. " +
+                    "Для строгой проверки используйте -PfirmwareAssetsRequired=true."
+            )
+            // пустой каталог ассетов — чтобы APK собрался без образов
+            firmwareAssets.get().asFile.resolve("demo").mkdirs()
+            firmwareAssets.get().asFile.resolve("first_boot").mkdirs()
+            return@doLast
+        }
         fun decodeB64(file: java.io.File): ByteArray {
             if (!file.isFile) {
                 throw GradleException(
@@ -197,8 +230,8 @@ android {
         applicationId = "dev.w801.flasher"
         minSdk = 24
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.1.0"
+        versionCode = 5
+        versionName = "1.1.1"
     }
 
     signingConfigs {
