@@ -12,6 +12,11 @@ data class LedPin(val label: String, val pin: String, val func: String)
  * (у W800/W801 — 2 МБ, у W806 — 1 МБ) и карта демо-светодиодов.
  * Сам протокол ROM-загрузчика (синхронизация 0x1B, XMODEM-1K, смена скорости,
  * reboot) у семейства одинаковый.
+ *
+ * Разметка Flash прошивок WM IoT SDK одинакова для обеих плат: загрузчик
+ * @0x8002000, таблица разделов @0xE000, раздел app @0x800F000 (у старого
+ * Secboot V0.6 приложение было @0x80D0000 / @0x8010000 — см. предупреждение
+ * о несовпадении адреса в MainActivity).
  */
 data class BoardProfile(
     val id: String,
@@ -23,6 +28,8 @@ data class BoardProfile(
     val flashBytes: Long,
     /** Кадр полного стирания флеша для этой платы. */
     val eraseCmd: ByteArray,
+    /** XIP-адрес раздела app таблицы разделов SDK — для проверки парности образа. */
+    val appFlashAddr: Long,
     /** Демо-светодиоды кита (таблица в карточке «Светодиоды»). */
     val leds: List<LedPin>,
     /** Примечание к таблице светодиодов. */
@@ -43,6 +50,7 @@ object Boards {
         chipLine = "W801 (XT804), 2 МБ flash, 288 КБ RAM",
         flashBytes = 2L * 1024 * 1024,
         eraseCmd = W80xProtocol.ERASE_CMD_2M,
+        appFlashAddr = 0x0800F000L,
         leds = listOf(
             LedPin("LED1", "PB5", "GPIO (LED_BUILTIN_1)"),
             LedPin("LED2", "PB25", "ШИМ PWM3 (LED_BUILTIN_2)"),
@@ -63,6 +71,7 @@ object Boards {
         chipLine = "W806 (XT804, QFN56), 1 МБ flash, 288 КБ RAM",
         flashBytes = 1L * 1024 * 1024,
         eraseCmd = W80xProtocol.ERASE_CMD_1M,
+        appFlashAddr = 0x0800F000L,
         leds = listOf(
             LedPin("LED1", "PB0", "ШИМ PWM0 (LED_BUILTIN_1)"),
             LedPin("LED2", "PB1", "ШИМ PWM1 (LED_BUILTIN_2)"),
