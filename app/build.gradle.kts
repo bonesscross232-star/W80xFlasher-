@@ -12,12 +12,13 @@ plugins {
  * cf963cd): загрузчик Secboot Va.2, таблицы разделов и приложение-мигалка
  * w80x_blinky. Исходники мигалки — каталог firmware/w80x_blinky.
  *
- * Бинарные файлы нельзя коммитить через GitHub API (содержимое искажается),
- * поэтому в репозитории они лежат как base64-текст (*.b64), а здесь
- * декодируются и ПОЛНОСТЬЮ проверяются: магия 9FFFFFA0, тип образа,
- * адреса, CRC32 payload и CRC32 заголовка (алгоритм из tools/wm/bin2img.py
- * SDK: crc32(data) ^ 0xFFFFFFFF, поля little-endian). Файл, не прошедший
- * проверку, останавливает сборку — в APK не попадёт битый образ.
+ * Образы генерируются скриптом firmware/tools/build_blinky.sh (в CI — перед
+ * сборкой APK; локально — при наличии окружения WM IoT SDK) и передаются сюда
+ * как base64-текст (*.b64). Здесь они декодируются и ПОЛНОСТЬЮ проверяются:
+ * магия 9FFFFFA0, тип образа, адреса, CRC32 payload и CRC32 заголовка
+ * (алгоритм из tools/wm/bin2img.py SDK: crc32(data) ^ 0xFFFFFFFF, поля
+ * little-endian). Файл, не прошедший проверку, останавливает сборку —
+ * в APK не попадёт битый образ.
  */
 
 val firmwareAssets = layout.buildDirectory.dir("generated/firmwareAssets")
@@ -39,7 +40,10 @@ val generateFirmwareAssets by tasks.registering {
     doLast {
         fun decodeB64(file: java.io.File): ByteArray {
             if (!file.isFile) {
-                throw GradleException("Не найден $file — артефакты SDK лежат в firmware/prebuilt")
+                throw GradleException(
+                    "Не найден $file — сначала соберите образы: firmware/tools/build_blinky.sh " +
+                        "(окружение WM IoT SDK, см. firmware/w80x_blinky/README.md) или CI workflow build-apk.yml"
+                )
             }
             val text = file.readText().replace(Regex("\\s"), "")
             val bytes = try {
