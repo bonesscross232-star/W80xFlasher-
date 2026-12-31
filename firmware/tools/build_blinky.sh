@@ -45,7 +45,7 @@ base64 -w 76 "$OUT_DIR/bootloader_Secboot_Va.2.img"     > "$HERE/../prebuilt/fir
 base64 -w 76 "$OUT_DIR/W801/partition_table_W801.img"   > "$HERE/../prebuilt/first_boot/partition_table_W801.img.b64"
 base64 -w 76 "$OUT_DIR/W806/partition_table_W806.img"   > "$HERE/../prebuilt/first_boot/partition_table_W806.img.b64"
 base64 -w 76 "$OUT_DIR/W801/w80x_blinky_W801.fls"       > "$HERE/../prebuilt/w80x_blinky_W801.fls.b64"
-base64 -w 76 "$OUT_DIR/W806/w80x_blinky_W806.fls.b64"   > "$HERE/../prebuilt/w80x_blinky_W806.fls.b64"
+base64 -w 76 "$OUT_DIR/W806/w80x_blinky_W806.fls"       > "$HERE/../prebuilt/w80x_blinky_W806.fls.b64"
 
 echo "=== Итог ==="
 ls -la "$OUT_DIR" "$OUT_DIR"/W801 "$OUT_DIR"/W806
