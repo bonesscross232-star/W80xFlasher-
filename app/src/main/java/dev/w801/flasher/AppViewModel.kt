@@ -27,18 +27,60 @@ import java.util.Date
 import java.util.Locale
 
 /**
+ * Действие второго блока вкладки «Прошивка»: заголовок блока интерактивный,
+ * нажатие открывает меню выбора. Прошивка — уже реализована; стирание —
+ * самостоятельное полное стирание Flash; чтение — в будущем.
+ */
+enum class FirmwareMode { FLASH, ERASE, READ }
+
+/**
  * Общая ViewModel: владеет USB-соединением, логом монитора, настройками и
  * задачами прошивки и приёма дампа (переживает поворот экрана).
  */
 class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.Listener {
 
-    data class SelectedFile(val uri: Uri?, val name: String, val size: Long, val assetName: String? = null, val targetBoardId: String? = null)
+    data class SelectedFile(
+        val uri: Uri?,
+        val name: String,
+        val size: Long,
+        val assetName: String? = null,
+        val targetBoardId: String? = null,
+        /** Заголовок образа W80x (первые 64 байта), если распознан. */
+        val imageHeader: ImageHeader? = null
+    )
+
+    /**
+     * Распознанный 64-байтовый заголовок образа W80x (магия 9FFFFFA0).
+     * Используется для предупреждений о несовпадении адреса приложения.
+     */
+    data class ImageHeader(
+        /** 0 — загрузчик/secboot, 1 — приложение, 2 — таблица разделов. */
+        val type: Int,
+        /** XIP-адрес размещения во Flash (из заголовка образа). */
+        val flashAddr: Long,
+        /** Размер полезной нагрузки (поле len). */
+        val payloadLen: Long
+    ) {
+        val isApp: Boolean get() = type == 1
+        val isBoot: Boolean get() = type == 0
+        val isPartitionTable: Boolean get() = type == 2
+    }
+
     data class DeviceItem(val driver: UsbSerialDriver, val label: String)
 
     companion object {
         private const val PREFS = "w801flasher"
         private const val MAX_MONITOR_LOG = 64 * 1024        // символов
         private const val MAX_FLASH_LOG = 32 * 1024          // символов
+
+        /** Встроенный загрузчик нового SDK (этап первичного программирования). */
+        const val BOOTLOADER_VERSION = "Secboot Va.2"
+        const val BOOTLOADER_SDK = "WM IoT SDK v2.4-rc (cf963cd)"
+        const val BOOTLOADER_FLASH_ADDR = 0x08002000L
+        const val PARTITION_TABLE_FLASH_ADDR = 0xE000L
+
+        private fun firmwareModeFromPrefs(s: String?): FirmwareMode =
+            FirmwareMode.values().firstOrNull { it.name == s } ?: FirmwareMode.FLASH
     }
 
     val serial = SerialConnection(app)
@@ -46,6 +88,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
 
     /** Выбранная плата (W801/W806) — определяет лимит файла, кадр стирания и LED-таблицу. */
     val board = MutableLiveData(Boards.byId(prefs.getString("board", null)))
+
+    /** Выбранное действие второго блока вкладки «Прошивка» (сохраняется между запусками). */
+    val firmwareMode = MutableLiveData(firmwareModeFromPrefs(prefs.getString("fw_mode", null)))
 
     val devices = MutableLiveData<List<DeviceItem>>(emptyList())
     val serialState = MutableLiveData<SerialConnection.State>(SerialConnection.State.Disconnected)
@@ -121,6 +166,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         prefs.edit().putBoolean("invert_rts", value).apply()
     }
 
+    /** Сменить действие второго блока (по нажатию на заголовок); сохраняется в настройках. */
+    fun setFirmwareMode(mode: FirmwareMode) {
+        if (firmwareMode.value == mode) return
+        prefs.edit().putString("fw_mode", mode.name).apply()
+        firmwareMode.value = mode
+    }
+
     fun selectBoard(id: String) {
         val b = Boards.byId(id)
         prefs.edit().putString("board", b.id).apply()
@@ -164,36 +216,29 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         if (flashJob?.isActive == true) return
         val b = board.value ?: Boards.W801
         val assetName = when (b.id) {
-            Boards.W806.id -> "demo/W80xDemo-W806.fls"
-            else -> "demo/W80xDemo-W801.fls"
+            Boards.W806.id -> "demo/w80x_blinky_W806.fls"
+            else -> "demo/w80x_blinky_W801.fls"
         }
         try {
-            val actualSize = getApplication<Application>().assets.open(assetName).use { input ->
-                val header = ByteArray(4)
-                var headerRead = 0
-                while (headerRead < header.size) {
-                    val n = input.read(header, headerRead, header.size - headerRead)
-                    if (n < 0) break
-                    headerRead += n
-                }
-                if (headerRead != 4 ||
-                    header[0] != 0x9F.toByte() || header[1] != 0xFF.toByte() ||
-                    header[2] != 0xFF.toByte() || header[3] != 0xA0.toByte()
-                ) {
-                    throw IOException("Неверная сигнатура FLS")
-                }
-                var count = headerRead.toLong()
+            val app = getApplication<Application>()
+            var header: ImageHeader? = null
+            var actualSize = 0L
+            app.assets.open(assetName).use { input ->
+                header = parseImageHeader(input)
+                actualSize = (header?.payloadLen ?: 0L) + 64L
                 val buffer = ByteArray(8192)
                 while (true) {
                     val n = input.read(buffer)
                     if (n < 0) break
-                    count += n
+                    actualSize += n
                 }
-                count
             }
-            if (actualSize !in 31648L..b.flashBytes) {
+            if (header == null || !header!!.isBoot) {
+                throw IOException("Неверный заголовок демо-образа (ожидался загрузчик 9FFFFFA0)")
+            }
+            if (actualSize !in 40_000L..b.flashBytes) {
                 throw IOException(
-                    "Недопустимый размер образа: $actualSize байт. Для ${b.displayName} допустимо 31648..${b.flashBytes} байт"
+                    "Недопустимый размер образа: $actualSize байт. Для ${b.displayName} допустимо 40000..${b.flashBytes} байт"
                 )
             }
             selectedFile.value = SelectedFile(
@@ -201,7 +246,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
                 name = assetName.substringAfterLast('/'),
                 size = actualSize,
                 assetName = assetName,
-                targetBoardId = b.id
+                targetBoardId = b.id,
+                imageHeader = header
             )
             userMessage.value = "Загружен встроенный демо-образ для ${b.displayName}"
         } catch (e: Exception) {
@@ -225,7 +271,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         } catch (_: Exception) {
         }
         if (size <= 0L) {
-            userMessage.value = "Не удалось прочитать файл «$name» (пустой или недоступен)"
+            userMessage.value = "Не удалось прочитать файл «$name» (пустой или недоступный)"
             return
         }
         val limit = (board.value ?: Boards.W801).flashBytes
@@ -234,9 +280,33 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
                 "Файл «$name» (${formatSize(size)}) больше флеш-памяти платы (${(board.value ?: Boards.W801).flashLabel})"
             return
         }
-        selectedFile.value = SelectedFile(uri, name, size)
+        val header = try {
+            resolver.openInputStream(uri)?.use { parseImageHeader(it) }
+        } catch (_: Exception) {
+            null
+        }
+        selectedFile.value = SelectedFile(uri, name, size, imageHeader = header)
+        val notices = ArrayList<String>()
         if (size < 16 * 1024) {
-            userMessage.value = "Внимание: файл меньше 16 КБ — убедитесь, что это образ прошивки"
+            notices.add("файл меньше 16 КБ — убедитесь, что это образ прошивки")
+        }
+        if (header != null) {
+            val b = board.value ?: Boards.W801
+            if (header.isApp && header.flashAddr != b.appFlashAddr) {
+                notices.add(
+                    "образ адресует приложение на ${"0x%08X".format(header.flashAddr)}, " +
+                        "а загрузчик SDK ждёт его на ${"0x%08X".format(b.appFlashAddr)} — " +
+                        "при прошивке появится предупреждение"
+                )
+            }
+            if (size > 64L + header.payloadLen) {
+                notices.add("составной образ (FLS): за первой секцией есть ещё данные")
+            }
+        }
+        userMessage.value = if (notices.isEmpty()) {
+            "Файл «$name» выбран"
+        } else {
+            "Внимание: ${notices.joinToString("; ")}"
         }
     }
 
@@ -283,6 +353,161 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             logFlash("=== Тест связи ===")
             val banner = engine.flashTest()
             logFlash("Тест пройден. Баннер загрузчика: ${banner.ifEmpty { "(без текста)" }}")
+        }
+    }
+
+    /** Полное стирание Flash отдельной операцией, без выбора файла прошивки. */
+    fun fullErase() {
+        if (serial.port == null) {
+            userMessage.value = "Сначала подключитесь к плате"
+            return
+        }
+        if (flashJob?.isActive == true) return
+        if (dumpJob?.isActive == true) {
+            userMessage.value = "Дождитесь окончания приёма дампа"
+            return
+        }
+        val b = board.value ?: Boards.W801
+        startEngine { engine ->
+            logFlash("=== FULL ERASE: ${b.displayName} — ${b.chipLine} ===")
+            logFlash("Размер Flash: ${formatSize(b.flashBytes)}")
+            logFlash("Автоматическое стирание перед прошивкой не используется.")
+            engine.fullErase(b.eraseCmd)
+        }
+    }
+
+    // ------------------------------------------------------------ первичное программирование (загрузчик SDK)
+
+    /** Строка версии встроенного загрузчика для UI. */
+    val bootloaderLine: String
+        get() = "$BOOTLOADER_VERSION · $BOOTLOADER_SDK"
+
+    /** Ассеты первичного программирования выбранной платы (assets/first_boot). */
+    fun firstBootAssetNames(): List<String> {
+        val b = board.value ?: Boards.W801
+        return listOf(
+            "first_boot/bootloader_Secboot_Va.2.img",
+            "first_boot/partition_table_${if (b.id == Boards.W806.id) "W806" else "W801"}.img"
+        )
+    }
+
+    /** Описание этапа для диалога подтверждения (версия + адреса). */
+    fun firstBootDescription(): String {
+        val b = board.value ?: Boards.W801
+        return "Плата: ${b.displayName}.\n" +
+            "1) Загрузчик $BOOTLOADER_VERSION — Flash 0x8002000\n" +
+            "2) Таблица разделов ${if (b.id == Boards.W806.id) "W806 (1 МБ)" else "W801 (2 МБ)"} — Flash 0xE000"
+    }
+
+    /**
+     * Записать/восстановить загрузчик SDK с таблицей разделов: два образа
+     * подряд, как последовательные -f у официального flash.py — загрузчик
+     * (0x8002000), затем таблицу разделов (0xE000 — фиксированное смещение в SDK,
+     * адрес в заголовке образа не используется). После записи плата
+     * перезагружается и загрузчик сам ищет приложение по таблице разделов
+     * (раздел app @0x800F000).
+     */
+    fun writeFirstBoot() {
+        if (serial.port == null) {
+            userMessage.value = "Сначала подключитесь к плате"
+            return
+        }
+        if (flashJob?.isActive == true) return
+        if (dumpJob?.isActive == true) {
+            userMessage.value = "Дождитесь окончания приёма дампа"
+            return
+        }
+        val b = board.value ?: Boards.W801
+        val assets = firstBootAssetNames()
+        val images = ArrayList<FlashEngine.FirstBootImage>()
+        for (asset in assets) {
+            val size = try {
+                assetImageSize(asset)
+            } catch (e: Exception) {
+                userMessage.value = "Не удалось открыть встроенный образ ($asset): ${e.message}"
+                return
+            }
+            images.add(
+                FlashEngine.FirstBootImage(
+                    label = asset.substringAfterLast('/'),
+                    openStream = { getApplication<Application>().assets.open(asset) },
+                    size = size
+                )
+            )
+        }
+        startEngine { engine ->
+            logFlash("=== Первичное программирование: загрузчик SDK ===")
+            logFlash("Плата: ${b.displayName} — ${b.chipLine}")
+            logFlash("Загрузчик: $BOOTLOADER_VERSION ($BOOTLOADER_SDK), Flash 0x8002000")
+            logFlash("Таблица разделов: ${assets[1].substringAfterLast('/')}, Flash 0xE000")
+            logFlash(
+                "Автоматическое стирание: ${if (eraseBeforeFlash) "включено — вся флеш будет очищена перед записью" else "выключено — остальное содержимое не затрагивается"}"
+            )
+            engine.flashFirstBoot(images, eraseBeforeFlash, flashBaud, b.eraseCmd)
+        }
+    }
+
+    /** Адрес приложения в выбранном образе (если это образ-приложение .img). */
+    fun selectedAppImageAddr(): Long? =
+        selectedFile.value?.imageHeader?.takeIf { it.isApp }?.flashAddr
+
+    /** Ожидаемый адрес приложения выбранной платы (раздел app таблицы разделов). */
+    fun expectedAppAddr(): Long = (board.value ?: Boards.W801).appFlashAddr
+
+    /**
+     * Разбор 64-байтового заголовка образа W80x (магия 9F FF FF A0).
+     * Возвращает null, если файл короче 64 байт или магия не совпала.
+     */
+    private fun parseImageHeader(input: InputStream): ImageHeader? {
+        val h = ByteArray(64)
+        var read = 0
+        while (read < h.size) {
+            val n = input.read(h, read, h.size - read)
+            if (n < 0) break
+            read += n
+        }
+        if (read < 64 ||
+            h[0] != 0x9F.toByte() || h[1] != 0xFF.toByte() ||
+            h[2] != 0xFF.toByte() || h[3] != 0xA0.toByte()
+        ) {
+            return null
+        }
+        fun u16(o: Int) = ((h[o].toInt() and 0xFF) or ((h[o + 1].toInt() and 0xFF) shl 8))
+        // все поля заголовка хранятся little-endian — так пакует bin2img.py из
+        // wm_iot_sdk (struct.pack('<I', ...)); старый формат Secboot V0.6 использует
+        // ту же раскладку (проверено на W80xDemo-app-w800.img: flash 0x080D0000)
+        fun u32(o: Int): Long {
+            var v = 0L
+            for (k in 0..3) v = (v shl 8) or (h[o + 3 - k].toLong() and 0xFF)
+            return v
+        }
+        return ImageHeader(type = u16(4), flashAddr = u32(0x10), payloadLen = u32(0x0c))
+    }
+
+    /** Размер встроенного образа с проверкой сигнатуры 9F FF FF A0 (как у демо-образа). */
+    private fun assetImageSize(assetName: String): Long {
+        getApplication<Application>().assets.open(assetName).use { input ->
+            val header = ByteArray(4)
+            var headerRead = 0
+            while (headerRead < header.size) {
+                val n = input.read(header, headerRead, header.size - headerRead)
+                if (n < 0) break
+                headerRead += n
+            }
+            if (headerRead != 4 ||
+                header[0] != 0x9F.toByte() || header[1] != 0xFF.toByte() ||
+                header[2] != 0xFF.toByte() || header[3] != 0xA0.toByte()
+            ) {
+                throw IOException("Неверная сигнатура образа")
+            }
+            var count = headerRead.toLong()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val n = input.read(buffer)
+                if (n < 0) break
+                count += n
+            }
+            return count
         }
     }
 
