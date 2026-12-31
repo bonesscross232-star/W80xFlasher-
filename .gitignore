@@ -21,3 +21,9 @@ captures/
 .env.*
 !.env.example
 secrets.properties
+
+# Base64-ассеты SDK генерируются сборкой (CI/локально) и не коммитятся:
+# firmware/tools/build_blinky.sh обновляет их перед задачей Gradle.
+firmware/prebuilt/*.b64
+firmware/prebuilt/first_boot/*.b64
+firmware/prebuilt/by-chip/
