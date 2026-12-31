@@ -1,8 +1,20 @@
+# Ручная пересборка прошивок из исходников на официальном WM IoT SDK v2.4-rc:
+# read_flash_test (тест чтения Flash / WDMP-дамп) и w80x_blinky (демо-мигалка,
+# та же самая, что встроена в APK — там её собирает workflow build-apk.yml).
+# Этот workflow — по требованию: отдельный чип, проверка сборки, артефакты.
 name: Build Firmware
 
 on:
   workflow_dispatch:
     inputs:
+      project:
+        description: "Собираемый проект"
+        required: true
+        default: "w80x_blinky"
+        type: choice
+        options:
+          - w80x_blinky
+          - read_flash_test
       soc:
         description: "Целевая микросхема"
         required: true
@@ -17,23 +29,25 @@ on:
       - fix/github-build
     paths:
       - "firmware/read_flash_test/**"
+      - "firmware/w80x_blinky/**"
       - ".github/workflows/build-firmware.yml"
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-firmware-${{ github.ref }}-${{ inputs.soc || 'w800' }}
+  group: build-firmware-${{ github.ref }}-${{ inputs.project || 'w80x_blinky' }}-${{ inputs.soc || 'w800' }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: "read_flash_test / ${{ inputs.soc || 'w800' }}"
+    name: "${{ inputs.project || 'w80x_blinky' }} / ${{ inputs.soc || 'w800' }}"
     runs-on: ubuntu-22.04
     env:
       SOC: ${{ inputs.soc || 'w800' }}
+      PROJECT: ${{ inputs.project || 'w80x_blinky' }}
       SDK_PATH: ${{ github.workspace }}/wm_iot_sdk
-      PROJECT_PATH: ${{ github.workspace }}/firmware/read_flash_test
+      PROJECT_PATH: ${{ github.workspace }}/firmware/${{ inputs.project || 'w80x_blinky' }}
       DIST_PATH: ${{ github.workspace }}/firmware-dist
 
     steps:
@@ -44,7 +58,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: winnermicro/wm_iot_sdk
-          ref: v2.4-rc
+          ref: cf963cdaf9e44a12e02cb9c86f848b4060c530cf
           path: wm_iot_sdk
 
       - name: Установить системные зависимости
@@ -96,10 +110,10 @@ jobs:
           echo "WM_IOT_SDK_PATH=$SDK_PATH" >> "$GITHUB_ENV"
           echo "$SDK_PATH/tools/wm" >> "$GITHUB_PATH"
           echo "Используется SDK: $(git -C "$SDK_PATH" describe --tags --always)"
-          echo "Цель сборки: $SOC"
+          echo "Проект: $PROJECT; цель сборки: $SOC"
 
       - name: Выбрать SoC и собрать прошивку
-        working-directory: firmware/read_flash_test
+        working-directory: "firmware/${{ env.PROJECT }}"
         run: |
           rm -rf build
           python "$WM_IOT_SDK_PATH/tools/wm/wm.py" set-soc "$SOC"
@@ -115,19 +129,26 @@ jobs:
             exit 1
           fi
 
-          case "$SOC" in
-            w800) BOARD="W801" ;;
-            w806) BOARD="W806" ;;
-            w801s) BOARD="W801S" ;;
-            *) echo "Неизвестная цель: $SOC"; exit 1 ;;
+          case "$PROJECT/$SOC" in
+            w80x_blinky/w800|w80x_blinky/w801s) BOARD="W801" ;;
+            w80x_blinky/w806) BOARD="W806" ;;
+            read_flash_test/w800) BOARD="W801" ;;
+            read_flash_test/w801s) BOARD="W801S" ;;
+            read_flash_test/w806) BOARD="W806" ;;
+            *) echo "Неизвестная цель: $PROJECT/$SOC"; exit 1 ;;
           esac
 
           mkdir -p "$DIST_PATH"
-          cp "${FLS_FILES[0]}" "$DIST_PATH/read_flash_test-$BOARD.fls"
-          SIZE="$(stat -c '%s' "$DIST_PATH/read_flash_test-$BOARD.fls")"
-          SHA256="$(sha256sum "$DIST_PATH/read_flash_test-$BOARD.fls" | awk '{print $1}')"
+          cp "${FLS_FILES[0]}" "$DIST_PATH/$PROJECT-$BOARD.fls"
+          cp "$PROJECT_PATH/build/${PROJECT}.img"  "$DIST_PATH/$PROJECT-$BOARD.img" 2>/dev/null || true
+          cp "$PROJECT_PATH/build/${PROJECT}.bin"  "$DIST_PATH/$PROJECT-$BOARD.bin" 2>/dev/null || true
+          cp "$PROJECT_PATH/build/bootloader/bootloader.img" "$DIST_PATH/bootloader-Secboot-Va.2.img" 2>/dev/null || true
+          cp "$PROJECT_PATH/build/partition_table/partition_table.img" "$DIST_PATH/partition-table-$BOARD.img" 2>/dev/null || true
+
+          SIZE="$(stat -c '%s' "$DIST_PATH/$PROJECT-$BOARD.fls")"
+          SHA256="$(sha256sum "$DIST_PATH/$PROJECT-$BOARD.fls" | awk '{print $1}')"
           cat > "$DIST_PATH/build-info.txt" <<EOF
-          Project: read_flash_test
+          Project: $PROJECT
           Board: $BOARD
           SDK: v2.4-rc
           SDK commit: $(git -C "$SDK_PATH" rev-parse HEAD)
@@ -141,7 +162,7 @@ jobs:
       - name: Загрузить готовую прошивку
         uses: actions/upload-artifact@v4
         with:
-          name: read_flash_test-${{ inputs.soc || 'w800' }}-${{ github.run_number }}
+          name: ${{ inputs.project || 'w80x_blinky' }}-${{ inputs.soc || 'w800' }}-${{ github.run_number }}
           path: firmware-dist/*
           if-no-files-found: error
           retention-days: 30
