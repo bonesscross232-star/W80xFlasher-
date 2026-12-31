@@ -13,6 +13,11 @@ import java.io.InputStream
  *   подготовка 115200 -> сброс(RTS)+синхронизация 0x1B (5 подряд 'C')
  *   -> [стирание флеша] -> [смена скорости] -> XMODEM-1K -> reboot + импульс RTS.
  *
+ * Для этапа «Первичное программирование» есть многообразный сценарий
+ * [flashFirstBoot] (загрузчик + таблица разделов) — как последовательные
+ * -i у официального flash.py: между образами повторная синхронизация
+ * без сброса (как sync_device() в flash.py).
+ *
  * Кадр стирания зависит от объёма флеша платы (2 МБ у W801, 1 МБ у W806)
  * и передаётся снаружи (см. [flashFile]).
  *
@@ -42,6 +47,16 @@ class FlashEngine(
     )
 
     class FlashException(message: String) : Exception(message)
+
+    /** Образ этапа первичного программирования (загрузчик или таблица разделов). */
+    data class FirstBootImage(
+        /** Подпись для лога, например «bootloader_Secboot_Va.2.img». */
+        val label: String,
+        /** Открывает поток образа (может вызываться повторно). */
+        val openStream: () -> InputStream,
+        /** Размер образа в байтах (с его 64-байтовым заголовком). */
+        val size: Long
+    )
 
     private var reader: PortReader? = null
 
@@ -103,7 +118,7 @@ class FlashEngine(
 
     /**
      * Тест связи: сброс + синхронизация + импульс RTS.
-     * @return баннер загрузчика (например, "Secboot V0.6").
+     * @return баннер загрузчика (например, "Secboot Va.2").
      */
     suspend fun flashTest(): String {
         begin()
@@ -114,6 +129,88 @@ class FlashEngine(
             resetPulse()
             onProgress(FlashProgress(Phase.DONE, "Связь с загрузчиком в порядке"))
             return banner
+        } finally {
+            finish()
+        }
+    }
+
+    /**
+     * Полное стирание Flash без прошивки: сброс + синхронизация + стирание,
+     * затем команда reboot и импульс RTS — как запуск flash.py только с -e.
+     */
+    suspend fun fullErase(eraseCmd: ByteArray) {
+        begin()
+        try {
+            preparePort()
+            syncWithReset()
+            eraseFlash(eraseCmd)
+
+            onProgress(FlashProgress(Phase.REBOOT, "Перезагрузка платы…"))
+            log("Команда перезагрузки: ${W80xProtocol.toHex(W80xProtocol.REBOOT_CMD)}")
+            try {
+                conn.write(W80xProtocol.REBOOT_CMD)
+            } catch (e: Exception) {
+                log("Не удалось отправить reboot-команду: ${e.message}")
+            }
+            delay(100)
+            resetPulse()
+
+            onProgress(FlashProgress(Phase.DONE, "Стирание завершено"))
+            log("Готово! Flash полностью стёрт, плата перезагружена.")
+        } finally {
+            finish()
+        }
+    }
+
+    /**
+     * Первичное программирование: несколько образов подряд, как последовательные
+     * -i у официального flash.py (tools/wm/flash.py):
+     *
+     *   подготовка -> сброс+синхронизация -> [стирание] -> [смена скорости]
+     *   -> образ 1 (XMODEM-1K) -> повторная синхронизация БЕЗ сброса
+     *   -> образ 2 (XMODEM-1K) -> … -> reboot + импульс RTS.
+     *
+     * Между образами НЕ дёргается RTS: после EOT загрузчик сам возвращается
+     * к ожиданию следующего образа и снова шлёт 'C' (sync_device у flash.py:
+     * слушать 'C', в тишину отправлять ESC). Завершающий reboot отправляется
+     * один раз, после последнего образа.
+     */
+    suspend fun flashFirstBoot(
+        images: List<FirstBootImage>,
+        erase: Boolean,
+        baud: Int,
+        eraseCmd: ByteArray
+    ) {
+        if (images.isEmpty()) throw FlashException("Список образов первичного программирования пуст")
+        begin()
+        try {
+            preparePort()
+            syncWithReset()
+
+            if (erase) eraseFlash(eraseCmd)
+            if (baud != W80xProtocol.BASE_BAUD) switchBaud(baud)
+
+            for ((index, image) in images.withIndex()) {
+                log("Образ ${index + 1}/${images.size}: ${image.label} (${image.size} байт)")
+                if (index > 0) syncQuiet()
+                val ok = attemptTransfer(image.openStream, image.size)
+                if (!ok) throw FlashException(
+                    "Плата не подтвердила приём образа «${image.label}» (XMODEM не завершён)"
+                )
+            }
+
+            onProgress(FlashProgress(Phase.REBOOT, "Перезагрузка платы…"))
+            log("Команда перезагрузки: ${W80xProtocol.toHex(W80xProtocol.REBOOT_CMD)}")
+            try {
+                conn.write(W80xProtocol.REBOOT_CMD)
+            } catch (e: Exception) {
+                log("Не удалось отправить reboot-команду: ${e.message}")
+            }
+            delay(100)
+            resetPulse()
+
+            onProgress(FlashProgress(Phase.DONE, "Первичное программирование завершено"))
+            log("Готово! Образы записаны, плата перезагружена.")
         } finally {
             finish()
         }
@@ -227,6 +324,34 @@ class FlashEngine(
         } catch (_: Exception) {
         }
         sendEsc(50)
+    }
+
+    /**
+     * Повторная синхронизация без сброса — как sync_device() из flash.py:
+     * слушаем порт (таймаут чтения 1 с), в тишину отправляем ESC, ждём
+     * SYNC_THRESHOLD подряд 'C'/'P'. Между образами первичного
+     * программирования загрузчик сам возвращается к ожиданию образа.
+     */
+    private suspend fun syncQuiet(totalMs: Long = 20000) {
+        val rd = reader!!
+        log("Синхронизация перед следующим образом (без сброса)…")
+        val start = SystemClock.elapsedRealtime()
+        var cnt = 0
+        while (SystemClock.elapsedRealtime() - start < totalMs) {
+            currentCoroutineContext().ensureActive()
+            val b = rd.readByte(1000)
+            if (b < 0) {
+                sendEsc(300)      // тишина: 30 ESC, как send_esc(30) у flash.py
+                continue
+            }
+            if (b == W80xProtocol.CHAR_C || b == 0x50) {
+                cnt++
+                if (cnt >= W80xProtocol.SYNC_THRESHOLD) return
+            } else {
+                cnt = 0
+            }
+        }
+        throw FlashException("Не дождался 'C' от загрузчика перед следующим образом")
     }
 
     /** Короткий импульс RTS (сброс -> запуск) — как reset_device() из flash.py. */
