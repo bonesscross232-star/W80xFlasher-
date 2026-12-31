@@ -28,6 +28,10 @@ import java.io.InputStream
  *  - автоматический повтор сброса, пока не появится ответ загрузчика;
  *  - если повышенная скорость не принята — автоматический откат на 115200
  *    и повторная передача (без повторного стирания);
+ *  - если плата не подтвердила приём файла — автоматический повтор после
+ *    сброса: при стёртом адресе 0x0 чип входит в ROM-загрузчик и принимает
+ *    полный .fls (фабричная запись) — закрывает случай, когда в RAM платы
+ *    ещё работал старый загрузчик, отклонивший образ новой разметки;
  *  - подсказка про кнопку BOOT, если загрузчик не отвечает более 3 с.
  */
 class FlashEngine(
@@ -86,8 +90,8 @@ class FlashEngine(
             if (erase) eraseFlash(eraseCmd)
             if (baud != W80xProtocol.BASE_BAUD) switchBaud(baud)
 
-            var ok = attemptTransfer(openStream, size)
-            if (!ok && baud != W80xProtocol.BASE_BAUD) {
+            var result = attemptTransfer(openStream, size)
+            if (!result.ok && baud != W80xProtocol.BASE_BAUD) {
                 // повышенная скорость не принята — откат на базовую и повтор
                 log("Скорость $baud не принята — возврат на ${W80xProtocol.BASE_BAUD} и повтор")
                 onProgress(FlashProgress(Phase.SYNC, "Возврат на ${W80xProtocol.BASE_BAUD} бод…"))
@@ -95,9 +99,29 @@ class FlashEngine(
                 delay(100)
                 reader = PortReader(conn.port!!)
                 syncWithReset(20000)
-                ok = attemptTransfer(openStream, size)
+                result = attemptTransfer(openStream, size)
             }
-            if (!ok) throw FlashException("Плата не подтвердила приём файла (XMODEM не завершён)")
+            if (!result.ok) {
+                // Плата не подтвердила приём. Частая причина: в RAM платы ещё работает
+                // СТАРЫЙ загрузчик (Secboot V0.6), который не принимает образы новой
+                // разметки SDK. После сброса с пустой/стёртой флеш (адрес 0x0) чип
+                // попадает в ROM-загрузчик — он принимает полный .fls (фабричная
+                // запись). Пробуем один раз заново: сброс + синхронизация + передача.
+                log("Повтор после сброса платы: Flash по адресу 0x0 пуст → чип войдёт в ROM-загрузчик")
+                onProgress(FlashProgress(Phase.SYNC, "Повтор через ROM-загрузчик…"))
+                syncWithReset(30000)
+                result = attemptTransfer(openStream, size)
+            }
+            if (!result.ok) {
+                val hint = if (result.note.isNotEmpty()) " (${result.note})" else ""
+                throw FlashException(
+                    "Плата не подтвердила приём файла$hint. Если Flash уже стёрта — " +
+                        "сбросьте плату (кнопка RST или RTS-импульс в мониторе) и повторите: " +
+                        "пустой адрес 0x0 переводит чип в ROM-загрузчик, который принимает " +
+                        "полный образ .fls. Если на плате старый Secboot V0.6 — используйте " +
+                        "демо-мигалку или «Первичное программирование» после сброса."
+                )
+            }
 
             onProgress(FlashProgress(Phase.REBOOT, "Перезагрузка платы…"))
             log("Команда перезагрузки: ${W80xProtocol.toHex(W80xProtocol.REBOOT_CMD)}")
@@ -193,9 +217,10 @@ class FlashEngine(
             for ((index, image) in images.withIndex()) {
                 log("Образ ${index + 1}/${images.size}: ${image.label} (${image.size} байт)")
                 if (index > 0) syncQuiet()
-                val ok = attemptTransfer(image.openStream, image.size)
-                if (!ok) throw FlashException(
-                    "Плата не подтвердила приём образа «${image.label}» (XMODEM не завершён)"
+                val result = attemptTransfer(image.openStream, image.size)
+                if (!result.ok) throw FlashException(
+                    "Плата не подтвердила приём образа «${image.label}»" +
+                        (if (result.note.isNotEmpty()) " (${result.note})" else "")
                 )
             }
 
@@ -427,8 +452,8 @@ class FlashEngine(
         reader?.drain()
     }
 
-    /** Одна попытка XMODEM-передачи файла (true при успехе). */
-    private suspend fun attemptTransfer(openStream: () -> InputStream, size: Long): Boolean {
+    /** Одна попытка XMODEM-передачи файла: ok + причина отказа для диагностики. */
+    private suspend fun attemptTransfer(openStream: () -> InputStream, size: Long): Xmodem1k.SendResult {
         val rd = reader!!
         // Синхронизация/erase могут оставить лишние C/P в программном или USB-буфере.
         // Сбрасываем их до старта XMODEM, чтобы старый C не был принят за ACK блока.
@@ -456,13 +481,14 @@ class FlashEngine(
                     val speed = if (now > start && done > 0) done * 1000 / (now - start) else 0
                     onProgress(FlashProgress(Phase.TRANSFER, "Передача…", done, total, speed))
                 }
-            }
+            },
+            onEvent = { msg -> log("XMODEM: $msg") }
         )
         val stream = try {
             openStream()
         } catch (e: Exception) {
             log("Не удалось открыть файл: ${e.message}")
-            return false
+            return Xmodem1k.SendResult(false, "не удалось открыть файл: ${e.message}")
         }
         return stream.use { modem.send(it, size) }
     }
