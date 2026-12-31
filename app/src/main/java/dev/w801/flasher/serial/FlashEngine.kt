@@ -119,6 +119,27 @@ class FlashEngine(
         }
     }
 
+    /**
+     * Самостоятельное полное стирание Flash без передачи прошивки.
+     * После подтверждения ROM-команды стирания сбрасываем плату, чтобы
+     * загрузчик не оставался в ожидании XMODEM-передачи.
+     */
+    suspend fun fullErase(eraseCmd: ByteArray) {
+        begin()
+        try {
+            preparePort()
+            syncWithReset()
+            log("=== FULL ERASE: запускаю команду полного стирания ===")
+            eraseFlash(eraseCmd)
+            onProgress(FlashProgress(Phase.REBOOT, "Перезапуск после стирания…"))
+            resetPulse()
+            onProgress(FlashProgress(Phase.DONE, "Полное стирание завершено"))
+            log("FULL ERASE завершён. Плата перезапущена.")
+        } finally {
+            finish()
+        }
+    }
+
     // ------------------------------------------------------------------ фазы
 
     private fun begin() {
