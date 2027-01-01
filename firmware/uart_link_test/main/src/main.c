@@ -239,7 +239,7 @@ static void send_counters(uint8_t type, uint32_t test_id, lnk_counters_t *c)
     put_u32(&p[24], c->ack_timeouts);
     put_u32(&p[28], c->nak_received);
     put_u32(&p[32], c->protocol_errors);
-    (void)send_frame(type, test_id, 0U, p, sizeof(p), NULL);
+    (void)send_frame(type, test_id, 0U, p, sizeof(p), c);
 }
 
 static uint8_t pattern_byte(uint32_t test_id, uint32_t sequence, uint32_t index)
