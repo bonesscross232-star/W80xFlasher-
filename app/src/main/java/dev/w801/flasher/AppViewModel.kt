@@ -86,6 +86,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
 
     private val connectionManager = SerialConnectionManager.get(app)
     val serial: SerialConnection = connectionManager.serial
+    val activeOperation: LiveData<String?> = connectionManager.operationState
     private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     /** Выбранная плата (W801/W806) — определяет лимит файла, кадр стирания и LED-таблицу. */
@@ -208,11 +209,21 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     }
 
     fun connect(item: DeviceItem) {
+        if (connectionManager.currentOperation() != null) {
+            userMessage.value = "Порт занят операцией: ${connectionManager.currentOperation()}"
+            return
+        }
         serial.rtsInverted = invertRts
         serial.requestConnect(item.driver, monitorBaud)
     }
 
-    fun disconnect() = serial.disconnect()
+    fun disconnect() {
+        if (connectionManager.currentOperation() != null) {
+            userMessage.value = "Нельзя отключить порт во время операции: ${connectionManager.currentOperation()}"
+            return
+        }
+        serial.disconnect()
+    }
 
     // ------------------------------------------------------------ файл прошивки
 
@@ -685,8 +696,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             userMessage.value = "Порт не подключён"
             return
         }
-        if (dumpJob?.isActive == true) {
-            userMessage.value = "Идёт приём дампа — отправка текста временно недоступна"
+        if (connectionManager.currentOperation() != null) {
+            userMessage.value = "Порт занят операцией: ${connectionManager.currentOperation()}"
             return
         }
         val payload = (text + ending).toByteArray(Charsets.UTF_8)
@@ -705,6 +716,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             userMessage.value = "Порт не подключён"
             return
         }
+        if (connectionManager.currentOperation() != null) {
+            userMessage.value = "Сброс недоступен во время операции: ${connectionManager.currentOperation()}"
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             serial.setRts(true)
             delay(60)
@@ -714,6 +729,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     }
 
     fun setRtsHold(hold: Boolean) {
+        if (connectionManager.currentOperation() != null) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 serial.setRts(hold)
