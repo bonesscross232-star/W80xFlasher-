@@ -27,6 +27,12 @@ import kotlin.concurrent.thread
  *    (~32 байта) переполняется и непрерывный поток DATA-кадров WDMP
  *    приходит обрывками. Поток чтения держит запрос почти постоянно,
  *    паузы потребителя (запись в файл, логирование) уходят в очередь.
+ *
+ * Параметры threaded-режима подобраны под CH34x на Android 12:
+ * короткий таймаут read (10 мс) уменьшает окна без IN-запроса;
+ * очередь 128×8 КиБ держит ~1 с потока на 115200 бод, чтобы
+ * обработка кадра (CRC, запись в SAF) не останавливала чтение;
+ * приоритет потока выше обычного, чтобы GC/UI реже вытесняли reader.
  */
 class PortReader(
     private val port: UsbSerialPort,
@@ -35,14 +41,27 @@ class PortReader(
 ) : ByteSource {
 
     private companion object {
-        /** Готовые чанки для потребителя: 64 × 4096 = 256 КБ ≈ 22 с потока на 115200 бод. */
-        private const val CHUNK_QUEUE_CAP = 64
+        /**
+         * Готовые чанки для потребителя.
+         * 128 × 8192 ≈ 1 МиБ ≈ 90 с потока на 115200 бод — с запасом
+         * на паузы записи SAF и логирования при блоках WDMP до 4096 байт.
+         */
+        private const val CHUNK_QUEUE_CAP = 128
 
-        /** Таймаут одиночного port.read() в потоке: короткий, чтобы close() не ждал долго. */
-        private const val READ_TIMEOUT_MS = 50
+        /**
+         * Таймаут одиночного port.read() в потоке.
+         * 50 мс было слишком много: буфер CH34x (~32–64 байта) на 115200 бод
+         * заполняется за ~3–5 мс; длинный простой без IN-запроса ронял
+         * DATA-кадры WDMP (в логах — 657 из 4120 байт после ACK по BEGIN).
+         * 10 мс держит запрос чаще, close() всё ещё завершается за разумное время.
+         */
+        private const val READ_TIMEOUT_MS = 10
+
+        /** Размер одного bulk-read; кратен типичному max-packet CH34x (32). */
+        private const val READ_BUFFER_SIZE = 8192
     }
 
-    private val buf = ByteArray(4096)
+    private val buf = ByteArray(if (threaded) READ_BUFFER_SIZE else 4096)
     private var pos = 0
     private var len = 0
 
@@ -60,7 +79,9 @@ class PortReader(
     init {
         if (threaded) {
             running = true
-            worker = thread(name = "w80x-port-reader") { readLoop() }
+            worker = thread(name = "w80x-port-reader", priority = Thread.NORM_PRIORITY + 2) {
+                readLoop()
+            }
         }
     }
 
@@ -75,11 +96,17 @@ class PortReader(
             if (n > 0) {
                 val chunk = buf.copyOf(n)
                 onRead?.invoke(chunk, n)
-                // Переполнение очереди: ждём потребителя; при close() выходим.
-                while (!chunks.offer(chunk)) {
+                var offered = chunks.offer(chunk)
+                while (!offered) {
                     if (!running) return
                     try {
-                        Thread.sleep(10)
+                        Thread.sleep(2)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return
+                    }
+                    offered = try {
+                        chunks.offer(chunk, 20, TimeUnit.MILLISECONDS)
                     } catch (_: InterruptedException) {
                         Thread.currentThread().interrupt()
                         return
@@ -89,11 +116,6 @@ class PortReader(
         }
     }
 
-    /**
-     * Прочитать один байт.
-     * @param timeoutMs сколько ждать данных.
-     * @return 0..255 или -1, если за таймаут ничего не пришло.
-     */
     override fun readByte(timeoutMs: Int): Int {
         if (threaded) {
             var chunk = current
@@ -118,7 +140,19 @@ class PortReader(
         return buf[pos++].toInt() and 0xFF
     }
 
-    /** Сбросить накопленный буфер (аналог empty_read() из flash.py). */
+    fun queuedBytes(): Int {
+        if (!threaded) return 0
+        var sum = 0
+        for (c in chunks) {
+            sum += c.size
+        }
+        val cur = current
+        if (cur != null && currentPos < cur.size) {
+            sum += cur.size - currentPos
+        }
+        return sum
+    }
+
     fun drain() {
         pos = 0
         len = 0
@@ -129,7 +163,6 @@ class PortReader(
         }
     }
 
-    /** Остановить поток чтения и отбросить буферы (действует в режиме [threaded]). */
     override fun close() {
         if (!threaded) return
         running = false

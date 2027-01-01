@@ -526,6 +526,15 @@ static int wdmp_do_dump(wm_device_t *flash, const wm_drv_flash_info_t *info)
         return (ret == -2) ? -2 : -3;
     }
 
+    /*
+     * After BEGIN is ACKed the Android receiver (especially PortReader on
+     * Android 12) may still be finishing openOutput()/logging before it
+     * starts scanning for the first DATA magic. A short settle gives the
+     * host time to keep continuous bulk-IN requests active before we blast
+     * a multi-kilobyte DATA frame into the CH34x FIFO.
+     */
+    vTaskDelay(pdMS_TO_TICKS(40U));
+
     while (offset < total) {
         uint32_t remaining = total - offset;
         uint32_t chunk = (remaining > block_size) ? block_size : remaining;
