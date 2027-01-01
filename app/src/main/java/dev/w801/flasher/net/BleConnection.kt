@@ -215,7 +215,7 @@ class BleConnection(private val context: Context) : WirelessTransport {
             val data = characteristic.value ?: return
             if (data.isEmpty()) return
             val sink = byteSink
-            if (sink != null) sink(data) else listener?.onSerialData(data)
+            if (sink != null) sink(data) else listener?.onSerialData(data.copyOf())
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {

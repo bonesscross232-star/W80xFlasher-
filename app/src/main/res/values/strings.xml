@@ -13,7 +13,12 @@
     <string name="conn_type_usb">USB</string>
     <string name="conn_type_wifi">Wi-Fi</string>
     <string name="conn_type_bluetooth">Bluetooth</string>
-    <string name="wireless_conn_hint">Беспроводное подключение — в разработке; пока доступен только USB.</string>
+    <string name="wireless_conn_hint">Беспроводная связь требует на плате прошивку-мост (firmware/w80x_wireless_bridge): консоль доступна сразу, прошивка — по протоколу WWB.</string>
+    <string name="wifi_host_hint">Адрес платы (хост[:порт])</string>
+    <string name="btn_ble_pick">Выбрать устройство…</string>
+    < <string name="ble_picked">Устройство: %1$s — сменить</string>
+    <string name="ble_scan_title">Bluetooth-устройства</string>
+    <string name="ble_scan_hint">Идёт поиск плат с прошивкой-мостом (сервис WWB UART)…</string>
 
     <!-- Второй блок: выбор действия по нажатию на заголовок -->
     <string name="firmware_mode_flash">Прошивка</string>
@@ -53,7 +58,7 @@
     <string name="btn_write_secboot">Записать/восстановить загрузчик (secboot)</string>
     <string name="secboot_erase_warning">При прошивке приложений (.img) отключайте «Стереть флеш перед прошивкой»: полное стирание удаляет записанный загрузчик SDK.</string>
     <string name="btn_wireless">Беспроводная связь</string>
-    <string name="wireless_note">Прошивка и отладка по Wi-Fi и Bluetooth — в разработке; первичное программирование выполняется по USB.</string>
+    <string name="wireless_note">Монитор, тест связи и прошивка .img по Wi-Fi/Bluetooth — через прошивку-мост (w80x_wireless_bridge); первичное программирование и полное стирание — по USB.</string>
 
     <!-- Монитор -->
     <string name="monitor_hint">Отправить в порт</string>
