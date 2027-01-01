@@ -75,7 +75,7 @@ object UartLinkProtocol {
 
                 val version = u8(data, 4)
                 val type = Type.fromId(u8(data, 5))
-                val flags = u16(data, 6)
+                val flags = u16(data, 6).toInt()
                 val testId = u32(data, 8)
                 val sequence = u32(data, 12)
                 val length = u16(data, 16)
