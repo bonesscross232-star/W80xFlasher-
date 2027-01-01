@@ -1,0 +1,71 @@
+package dev.w801.flasher.serial
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbManager
+import androidx.core.content.ContextCompat
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Process-wide owner of the USB-UART connection.
+ *
+ * The connection must outlive an Activity/ViewModel while a foreground service
+ * is running. This manager keeps exactly one SerialConnection instance and
+ * handles USB detach broadcasts independently of the UI lifecycle.
+ */
+class SerialConnectionManager private constructor(context: Context) {
+
+    private val appContext = context.applicationContext
+
+    val serial = SerialConnection(appContext)
+
+    private val activeOperation = AtomicReference<String?>(null)
+
+    private val detachReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action != UsbManager.ACTION_USB_DEVICE_DETACHED) return
+            @Suppress("DEPRECATION")
+            val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
+            device?.let { serial.handleDetached(it) }
+        }
+    }
+
+    init {
+        // Registered against the application context: it remains active when
+        // MainActivity is stopped or destroyed while a service owns the port.
+        ContextCompat.registerReceiver(
+            appContext,
+            detachReceiver,
+            IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    /**
+     * Acquire the single hardware-operation slot (flash, dump or stress test).
+     * The owner token must be reused for the matching releaseOperation() call.
+     */
+    fun tryAcquireOperation(owner: String): Boolean {
+        require(owner.isNotBlank()) { "Operation owner must not be blank" }
+        return activeOperation.compareAndSet(null, owner)
+    }
+
+    fun releaseOperation(owner: String) {
+        activeOperation.compareAndSet(owner, null)
+    }
+
+    fun currentOperation(): String? = activeOperation.get()
+
+    companion object {
+        @Volatile
+        private var instance: SerialConnectionManager? = null
+
+        fun get(context: Context): SerialConnectionManager =
+            instance ?: synchronized(this) {
+                instance ?: SerialConnectionManager(context).also { instance = it }
+            }
+    }
+}
