@@ -34,6 +34,13 @@ import java.util.Locale
 enum class FirmwareMode { FLASH, ERASE, READ }
 
 /**
+ * Тип подключения к плате: USB (UART-мост) — работает сейчас; Wi-Fi и
+ * Bluetooth — беспроводная прошивка и отладка, в разработке
+ * (ветка feature/wifi-bluetooth).
+ */
+enum class ConnectionType { USB, WIFI, BLUETOOTH }
+
+/**
  * Общая ViewModel: владеет USB-соединением, логом монитора, настройками и
  * задачами прошивки и приёма дампа (переживает поворот экрана).
  */
@@ -81,6 +88,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
 
         private fun firmwareModeFromPrefs(s: String?): FirmwareMode =
             FirmwareMode.values().firstOrNull { it.name == s } ?: FirmwareMode.FLASH
+
+        private fun connectionTypeFromPrefs(s: String?): ConnectionType =
+            ConnectionType.values().firstOrNull { it.name == s } ?: ConnectionType.USB
     }
 
     val serial = SerialConnection(app)
@@ -91,6 +101,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
 
     /** Выбранное действие второго блока вкладки «Прошивка» (сохраняется между запусками). */
     val firmwareMode = MutableLiveData(firmwareModeFromPrefs(prefs.getString("fw_mode", null)))
+
+    /** Выбранный тип подключения: USB работает; Wi-Fi/Bluetooth — заготовка (сохраняется между запусками). */
+    val connectionType = MutableLiveData(connectionTypeFromPrefs(prefs.getString("conn_type", null)))
 
     val devices = MutableLiveData<List<DeviceItem>>(emptyList())
     val serialState = MutableLiveData<SerialConnection.State>(SerialConnection.State.Disconnected)
@@ -171,6 +184,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         if (firmwareMode.value == mode) return
         prefs.edit().putString("fw_mode", mode.name).apply()
         firmwareMode.value = mode
+    }
+
+    /** Сменить тип подключения (USB сейчас; Wi-Fi/Bluetooth — в разработке). */
+    fun setConnectionType(type: ConnectionType) {
+        if (connectionType.value == type) return
+        prefs.edit().putString("conn_type", type.name).apply()
+        connectionType.value = type
     }
 
     fun selectBoard(id: String) {
@@ -715,7 +735,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         val clean = StringBuilder(decoded.length)
         for (ch in decoded) {
             clean.append(
-                if (ch == '\n' || ch == '\t' || (ch in ' ' .. '~') || ch >= ' ') ch else '·'
+                if (ch == '\n' || ch == '\t' || (ch in ' ' .. '~') || ch >= ' ') ch else '·'
             )
         }
         appendMonitor(clean.toString())

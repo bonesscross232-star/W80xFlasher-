@@ -130,6 +130,25 @@ class MainActivity : AppCompatActivity() {
     private fun setupConnectionCard() {
         val card = binding.screenFlash
 
+        // тип подключения: USB работает; Wi-Fi и Bluetooth — заготовка
+        // беспроводной прошивки/отладки (ветка feature/wifi-bluetooth)
+        val connType = model.connectionType.value ?: ConnectionType.USB
+        card.chipGroupConnectionType.check(
+            when (connType) {
+                ConnectionType.USB -> R.id.chip_conn_usb
+                ConnectionType.WIFI -> R.id.chip_conn_wifi
+                ConnectionType.BLUETOOTH -> R.id.chip_conn_bluetooth
+            }
+        )
+        card.chipGroupConnectionType.setOnCheckedStateChangeListener { _, checkedIds ->
+            val t = when (checkedIds.firstOrNull()) {
+                R.id.chip_conn_wifi -> ConnectionType.WIFI
+                R.id.chip_conn_bluetooth -> ConnectionType.BLUETOOTH
+                else -> ConnectionType.USB
+            }
+            if (t != model.connectionType.value) model.setConnectionType(t)
+        }
+
         // выбор платы: от неё зависят лимит файла, кадр стирания и таблица LED.
         // Перенесён из блока прошивки — теперь первый пункт блока «Подключение».
         val boardLabels = Boards.ALL.map { it.displayName }
@@ -173,6 +192,12 @@ class MainActivity : AppCompatActivity() {
 
         card.btnConnect.setOnClickListener {
             if (model.serial.port == null) {
+                // беспроводные типы пока не подключаются (кнопка и так неактивна — защита на всякий случай)
+                if ((model.connectionType.value ?: ConnectionType.USB) != ConnectionType.USB) {
+                    model.userMessage.value =
+                        "Беспроводное подключение (Wi-Fi/Bluetooth) — в разработке. Пока доступен только USB."
+                    return@setOnClickListener
+                }
                 val items = model.devices.value ?: emptyList()
                 if (items.isEmpty()) {
                     model.userMessage.value = "Нет USB-устройств. Подключите плату и нажмите «Обновить»."
@@ -223,6 +248,8 @@ class MainActivity : AppCompatActivity() {
         card.btnFullErase.setOnClickListener { showFullEraseConfirmation() }
         card.btnLoadDemoFirmware.setOnClickListener { model.loadDemoFirmware() }
         card.btnWriteSecboot.setOnClickListener { showFirstBootConfirmation() }
+        // беспроводная связь — заготовка: пояснение, что появится в этой ветке
+        card.btnWireless.setOnClickListener { showWirelessDialog() }
         // версия встроенного загрузчика SDK — строка в блоке «Первичное программирование»
         card.textBootloaderVersion.text =
             getString(R.string.bootloader_version_line, AppViewModel.BOOTLOADER_VERSION, AppViewModel.BOOTLOADER_SDK)
@@ -331,6 +358,12 @@ class MainActivity : AppCompatActivity() {
         updateButtons()
     }
 
+    /** Отражает выбранный тип подключения: подсказка и доступность USB-строк блока. */
+    private fun renderConnectionType(type: ConnectionType) {
+        binding.screenFlash.textWirelessHint.isVisible = type != ConnectionType.USB
+        updateButtons()
+    }
+
     private fun showFullEraseConfirmation() {
         val b = model.board.value ?: Boards.W801
         android.app.AlertDialog.Builder(this)
@@ -366,6 +399,26 @@ class MainActivity : AppCompatActivity() {
             )
             .setPositiveButton("Записать") { _, _ -> model.writeFirstBoot() }
             .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    /**
+     * Пояснение по кнопке «Беспроводная связь»: что в разработке и почему
+     * первичное программирование остаётся за USB.
+     */
+    private fun showWirelessDialog() {
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Беспроводная связь")
+            .setMessage(
+                "Прошивка и отладка платы по Wi-Fi и Bluetooth — в разработке.\n\n" +
+                    "Первичное программирование (загрузчик SDK и таблица разделов) выполняется только по USB: " +
+                    "ROM-загрузчик W80x принимает данные по UART, и до первой записи прошивки у платы " +
+                    "ещё нет беспроводного интерфейса.\n\n" +
+                    "После прошивки образа с OTA-поддержкой станут возможны беспроводная прошивка " +
+                    "и монитор/отладка по Wi-Fi и Bluetooth.\n\n" +
+                    "Выбор типа подключения уже доступен в блоке «Подключение»."
+            )
+            .setPositiveButton("Понятно", null)
             .show()
     }
 
@@ -425,6 +478,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         model.firmwareMode.observe(this) { mode -> renderFirmwareMode(mode) }
+        model.connectionType.observe(this) { t -> renderConnectionType(t) }
 
         model.devices.observe(this) { items ->
             val labels = if (items.isEmpty()) {
@@ -659,19 +713,26 @@ class MainActivity : AppCompatActivity() {
         val connected = model.serial.port != null
         val running = model.flashRunning.value == true
         val dumping = model.dumpRunning.value == true
+        val usbSelected = model.connectionType.value == ConnectionType.USB
         val flash = binding.screenFlash
         val mon = binding.screenMonitor
 
-        // во время прошивания или приёма дампа операции исключают друг друга
+        // во время прошивания или приёма дампа операции исключают друг друга;
+        // при беспроводном типе USB-строки недоступны (кнопка «Подключить»
+        // остаётся активной при живом USB-соединении, чтобы можно было отключиться)
         flash.btnFlash.isEnabled = connected && !running && !dumping && model.selectedFile.value != null
         flash.btnTest.isEnabled = connected && !running && !dumping
         flash.btnFullErase.isEnabled = connected && !running && !dumping
-        flash.btnConnect.isEnabled = !running && !dumping
+        flash.btnConnect.isEnabled = !running && !dumping && (usbSelected || connected)
         flash.btnPickFile.isEnabled = !running && !dumping
         flash.btnLoadDemoFirmware.isEnabled = !running && !dumping
         flash.btnWriteSecboot.isEnabled = connected && !running && !dumping
         flash.btnReadFlash.isEnabled = false
+        flash.btnWireless.isEnabled = !running && !dumping
         flash.spinnerBoard.isEnabled = !running && !dumping
+        flash.spinnerDevices.isEnabled = usbSelected && !running && !dumping
+        flash.btnRefreshDevices.isEnabled = usbSelected && !running && !dumping
+        flash.spinnerPortBaud.isEnabled = usbSelected && !running && !dumping
         mon.btnSend.isEnabled = connected && !running && !dumping
         mon.btnRtsReset.isEnabled = connected && !running && !dumping
         mon.switchRts.isEnabled = connected && !running && !dumping
