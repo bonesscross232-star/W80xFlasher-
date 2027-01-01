@@ -41,18 +41,18 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-firmware-${{ github.ref }}-${{ inputs.project || 'w80x_blinky' }}-${{ inputs.soc || 'w800' }}
+  group: build-firmware-${{ github.ref }}-${{ inputs.project || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'uart_link_test' || 'w80x_blinky') }}-${{ inputs.soc || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'w801s' || 'w800') }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: "${{ inputs.project || 'w80x_blinky' }} / ${{ inputs.soc || 'w800' }}"
+    name: "${{ inputs.project || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'uart_link_test' || 'w80x_blinky') }} / ${{ inputs.soc || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'w801s' || 'w800') }}"
     runs-on: ubuntu-22.04
     env:
-      SOC: ${{ inputs.soc || 'w800' }}
-      PROJECT: ${{ inputs.project || 'w80x_blinky' }}
+      SOC: ${{ inputs.soc || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'w801s' || 'w800') }}
+      PROJECT: ${{ inputs.project || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'uart_link_test' || 'w80x_blinky') }}
       SDK_PATH: ${{ github.workspace }}/wm_iot_sdk
-      PROJECT_PATH: ${{ github.workspace }}/firmware/${{ inputs.project || 'w80x_blinky' }}
+      PROJECT_PATH: ${{ github.workspace }}/firmware/${{ inputs.project || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'uart_link_test' || 'w80x_blinky') }}
       DIST_PATH: ${{ github.workspace }}/firmware-dist
 
     steps:
@@ -168,7 +168,7 @@ jobs:
       - name: Загрузить готовую прошивку
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ inputs.project || 'w80x_blinky' }}-${{ inputs.soc || 'w800' }}-${{ github.run_number }}
+          name: ${{ inputs.project || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'uart_link_test' || 'w80x_blinky') }}-${{ inputs.soc || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'w801s' || 'w800') }}-${{ github.run_number }}
           path: firmware-dist/*
           if-no-files-found: error
           retention-days: 30
