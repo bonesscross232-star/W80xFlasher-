@@ -35,8 +35,8 @@ import java.util.Locale
 enum class FirmwareMode { FLASH, ERASE, READ }
 
 /**
- * Общая ViewModel: владеет USB-соединением, логом монитора, настройками и
- * задачами прошивки и приёма дампа (переживает поворот экрана).
+ * Общая ViewModel: использует процессный USB-менеджер, хранит UI-состояние,
+ * настройки и задачи прошивки/дампа (переживает поворот экрана).
  */
 class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.Listener {
 
@@ -761,6 +761,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
 
     override fun onSerialStateChanged(state: SerialConnection.State) {
         serialState.postValue(state)
+        if (state == SerialConnection.State.Disconnected) {
+            // Обновляем список устройств и при отключении USB, и при ручном disconnect.
+            refreshDevices()
+        }
     }
 
     override fun onSerialError(message: String) {
