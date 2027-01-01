@@ -14,6 +14,7 @@ import com.hoho.android.usbserial.driver.UsbSerialDriver
 import dev.w801.flasher.serial.DumpEngine
 import dev.w801.flasher.serial.FlashEngine
 import dev.w801.flasher.serial.SerialConnection
+import dev.w801.flasher.serial.SerialConnectionManager
 import dev.w801.flasher.serial.W80xProtocol
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -83,7 +84,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             FirmwareMode.values().firstOrNull { it.name == s } ?: FirmwareMode.FLASH
     }
 
-    val serial = SerialConnection(app)
+    private val connectionManager = SerialConnectionManager.get(app)
+    val serial: SerialConnection = connectionManager.serial
     private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     /** Выбранная плата (W801/W806) — определяет лимит файла, кадр стирания и LED-таблицу. */
@@ -126,12 +128,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     private val flashBuf = StringBuilder()
 
     init {
-        serial.listener = this
+        serial.addListener(this)
         serial.rtsInverted = invertRts
     }
 
     override fun onCleared() {
-        serial.disconnect()
+        // USB ownership belongs to the process-wide manager, not this UI model.
+        // A foreground service may still be using the same connection.
+        serial.removeListener(this)
     }
 
     // ------------------------------------------------------------ настройки
@@ -144,7 +148,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     fun setMonitorBaud(baud: Int) {
         monitorBaud = baud
         prefs.edit().putInt("monitor_baud", baud).apply()
-        if (serial.port != null && flashJob?.isActive != true && dumpJob?.isActive != true) {
+        if (serial.port != null && flashJob?.isActive != true && dumpJob?.isActive != true && connectionManager.currentOperation() == null) {
             viewModelScope.launch(Dispatchers.IO) {
                 try {
                     serial.setBaud(baud)
@@ -564,6 +568,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     }
 
     private fun startEngine(action: suspend (FlashEngine) -> Unit) {
+        val operationOwner = "app-view-model:flash"
+        if (!connectionManager.tryAcquireOperation(operationOwner)) {
+            userMessage.value = "Порт занят другой операцией: ${connectionManager.currentOperation()}"
+            return
+        }
         flashRunning.value = true
         flashJob = viewModelScope.launch(Dispatchers.IO) {
             val engine = FlashEngine(serial, ::logFlash) { p -> flashProgress.postValue(p) }
@@ -590,6 +599,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
                 } catch (_: Exception) {
                 }
                 flashRunning.postValue(false)
+                connectionManager.releaseOperation(operationOwner)
             }
         }
     }
@@ -611,6 +621,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             return
         }
         if (dumpJob?.isActive == true) return
+        val operationOwner = "app-view-model:dump"
+        if (!connectionManager.tryAcquireOperation(operationOwner)) {
+            userMessage.value = "Порт занят другой операцией: ${connectionManager.currentOperation()}"
+            return
+        }
         val resolver = getApplication<Application>().contentResolver
         val expectedFlashBytes = board.value?.flashBytes
         dumpProgress.value = null
@@ -642,6 +657,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
                 logFlash("ОШИБКА приёма дампа: ${e.message}")
             } finally {
                 dumpRunning.postValue(false)
+                connectionManager.releaseOperation(operationOwner)
             }
         }
     }
