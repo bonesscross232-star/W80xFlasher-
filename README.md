@@ -71,7 +71,7 @@ WM IoT SDK (wm_iot_sdk)** компании WinnerMicro, включая кадр�
 
 Шаги:
 
-1. Откройте каталог проекта в Android Studio (`Open` → папку `W80xFlasher`).
+1. Откройте каталог проекта в Android Studio (`Open` → папка `W80xFlasher`).
 2. Дождитесь синхронизации Gradle (зависимость `com.github.mik3y:usb-serial-for-android:3.12.0`
    тянется с JitPack — репозиторий уже прописан в `settings.gradle.kts`).
 3. Подключите телефон, включите отладку по USB, нажмите **Run**.
