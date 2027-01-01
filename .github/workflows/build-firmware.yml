@@ -1,5 +1,6 @@
 # Ручная пересборка прошивок из исходников на официальном WM IoT SDK v2.4-rc:
-# read_flash_test (тест чтения Flash / WDMP-дамп) и w80x_blinky (демо-мигалка,
+# read_flash_test (чтение Flash / WDMP), w80x_blinky (демо-мигалка),
+# uart_link_test (независимая диагностика USB-UART),
 # та же самая, что встроена в APK — там её собирает workflow build-apk.yml).
 # Этот workflow — по требованию: отдельный чип, проверка сборки, артефакты.
 # Экшены — на Node 24 (checkout@v7, setup-python@v7, upload-artifact@v7).
@@ -16,6 +17,7 @@ on:
         options:
           - w80x_blinky
           - read_flash_test
+          - uart_link_test
       soc:
         description: "Целевая микросхема"
         required: true
@@ -28,9 +30,11 @@ on:
   push:
     branches:
       - fix/github-build
+      - feature/uart-link-stress-test
     paths:
       - "firmware/read_flash_test/**"
       - "firmware/w80x_blinky/**"
+      - "firmware/uart_link_test/**"
       - ".github/workflows/build-firmware.yml"
 
 permissions:
@@ -136,7 +140,8 @@ jobs:
             read_flash_test/w800) BOARD="W801" ;;
             read_flash_test/w801s) BOARD="W801S" ;;
             read_flash_test/w806) BOARD="W806" ;;
-            *) echo "Неизвестная цель: $PROJECT/$SOC"; exit 1 ;;
+            uart_link_test/w801s) BOARD="W801" ;;
+            *) echo "Неизвестная или пока не поддерживаемая цель: $PROJECT/$SOC"; exit 1 ;;
           esac
 
           mkdir -p "$DIST_PATH"
