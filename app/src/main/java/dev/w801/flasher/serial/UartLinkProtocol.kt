@@ -87,7 +87,7 @@ object UartLinkProtocol {
                     discardedBytes++
                     continue
                 }
-                val total = HEADER_SIZE + length
+                val total = HEADER_SIZE + length.toInt()
                 if (data.size < total) break
                 val payload = data.copyOfRange(HEADER_SIZE, total)
                 val expectedPayloadCrc = u32(data, 20)
