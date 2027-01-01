@@ -75,6 +75,37 @@
                     android:textColor="?attr/colorOnSurfaceVariant"
                     android:visibility="gone" />
 
+                <!-- Адрес платы при Wi-Fi: host[:port] (порт по умолчанию 3333),
+                     как в прошивке беспроводного моста w80x_wireless_bridge. -->
+                <com.google.android.material.textfield.TextInputLayout
+                    android:id="@+id/layout_wifi_host"
+                    style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:hint="@string/wifi_host_hint"
+                    android:visibility="gone">
+
+                    <com.google.android.material.textfield.TextInputEditText
+                        android:id="@+id/edit_wifi_host"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:imeOptions="actionDone"
+                        android:inputType="textUri"
+                        android:maxLines="1"
+                        android:singleLine="true" />
+                </com.google.android.material.textfield.TextInputLayout>
+
+                <!-- Выбор BLE-устройства (сканирование по сервису WWB UART) при Bluetooth. -->
+                <Button
+                    android:id="@+id/btn_ble_pick"
+                    style="?attr/materialButtonOutlinedStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="@string/btn_ble_pick"
+                    android:visibility="gone" />
+
                 <!-- Выбор платы: от неё зависят лимит файла, кадр стирания и таблица LED.
                      Перенесён из блока прошивки; теперь — первый пункт блока «Подключение». -->
                 <LinearLayout
@@ -328,12 +359,12 @@
 
                     <Button
                         android:id="@+id/btn_read_flash"
-                        style="?attr/materialButtonOutlinedStyle"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:enabled="false"
-                        android:text="@string/btn_read_flash" />
+                            style="?attr/materialButtonOutlinedStyle"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:enabled="false"
+                            android:text="@string/btn_read_flash" />
                 </LinearLayout>
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>

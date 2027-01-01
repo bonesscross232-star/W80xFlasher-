@@ -16,7 +16,7 @@
     <string name="wireless_conn_hint">Беспроводная связь требует на плате прошивку-мост (firmware/w80x_wireless_bridge): консоль доступна сразу, прошивка — по протоколу WWB.</string>
     <string name="wifi_host_hint">Адрес платы (хост[:порт])</string>
     <string name="btn_ble_pick">Выбрать устройство…</string>
-    < <string name="ble_picked">Устройство: %1$s — сменить</string>
+    <string name="ble_picked">Устройство: %1$s — сменить</string>
     <string name="ble_scan_title">Bluetooth-устройства</string>
     <string name="ble_scan_hint">Идёт поиск плат с прошивкой-мостом (сервис WWB UART)…</string>
 
