@@ -1,11 +1,5 @@
 package dev.w801.flasher
 
-import android.content.BroadcastReceiver
-import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
-import android.hardware.usb.UsbDevice
-import android.hardware.usb.UsbManager
 import android.os.Bundle
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -18,7 +12,6 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
 import dev.w801.flasher.databinding.ActivityMainBinding
 import dev.w801.flasher.serial.DumpEngine
@@ -45,17 +38,6 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.CreateDocument("application/octet-stream")
     ) { uri -> uri?.let { model.startDump(it) } }
 
-    private val detachReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (UsbManager.ACTION_USB_DEVICE_DETACHED == intent.action) {
-                @Suppress("DEPRECATION")
-                val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
-                device?.let { model.serial.handleDetached(it) }
-                model.refreshDevices()
-            }
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -73,12 +55,6 @@ class MainActivity : AppCompatActivity() {
         setupMonitorCard()
         observeModel()
         updateButtons()
-
-        ContextCompat.registerReceiver(
-            this, detachReceiver,
-            IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED),
-            ContextCompat.RECEIVER_EXPORTED
-        )
 
         // если приложение открылось подключением платы (USB_DEVICE_ATTACHED)
         model.refreshDevices()
@@ -98,14 +74,6 @@ class MainActivity : AppCompatActivity() {
         super.onRestoreInstanceState(savedInstanceState)
         // Restore the screen after Android restores the view hierarchy.
         showScreen(binding.bottomNav.selectedItemId)
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        try {
-            unregisterReceiver(detachReceiver)
-        } catch (_: Exception) {
-        }
     }
 
     // ------------------------------------------------------------------ навигация
