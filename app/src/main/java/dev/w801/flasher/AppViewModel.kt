@@ -735,7 +735,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         val clean = StringBuilder(decoded.length)
         for (ch in decoded) {
             clean.append(
-                if (ch == '\n' || ch == '\t' || (ch in ' ' .. '~') || ch >= ' ') ch else '·'
+                if (ch == '\n' || ch == '\t' || (ch in ' ' .. '~') || ch >= '\u00a0') ch else '·'
             )
         }
         appendMonitor(clean.toString())
