@@ -475,6 +475,8 @@ class MainActivity : AppCompatActivity() {
 
         model.dumpRunning.observe(this) { _ -> updateButtons() }
 
+        model.activeOperation.observe(this) { updateButtons() }
+
         model.dumpProgress.observe(this) { p -> renderDumpProgress(p) }
 
         model.flashProgress.observe(this) { p ->
@@ -639,23 +641,25 @@ class MainActivity : AppCompatActivity() {
         val connected = model.serial.port != null
         val running = model.flashRunning.value == true
         val dumping = model.dumpRunning.value == true
+        val operationBusy = model.activeOperation.value != null
+        val busy = running || dumping || operationBusy
         val flash = binding.screenFlash
         val mon = binding.screenMonitor
 
-        // во время прошивания или приёма дампа операции исключают друг друга
-        flash.btnFlash.isEnabled = connected && !running && !dumping && model.selectedFile.value != null
-        flash.btnTest.isEnabled = connected && !running && !dumping
-        flash.btnFullErase.isEnabled = connected && !running && !dumping
-        flash.btnConnect.isEnabled = !running && !dumping
-        flash.btnPickFile.isEnabled = !running && !dumping
-        flash.btnLoadDemoFirmware.isEnabled = !running && !dumping
-        flash.btnWriteSecboot.isEnabled = connected && !running && !dumping
+        // Все операции с портом взаимоисключающие, включая будущий фоновый тест.
+        flash.btnFlash.isEnabled = connected && !busy && model.selectedFile.value != null
+        flash.btnTest.isEnabled = connected && !busy
+        flash.btnFullErase.isEnabled = connected && !busy
+        flash.btnConnect.isEnabled = !busy
+        flash.btnPickFile.isEnabled = !busy
+        flash.btnLoadDemoFirmware.isEnabled = !busy
+        flash.btnWriteSecboot.isEnabled = connected && !busy
         flash.btnReadFlash.isEnabled = false
-        flash.spinnerBoard.isEnabled = !running && !dumping
-        mon.btnSend.isEnabled = connected && !running && !dumping
-        mon.btnRtsReset.isEnabled = connected && !running && !dumping
-        mon.switchRts.isEnabled = connected && !running && !dumping
-        mon.btnDump.isEnabled = connected && !running && !dumping
+        flash.spinnerBoard.isEnabled = !busy
+        mon.btnSend.isEnabled = connected && !busy
+        mon.btnRtsReset.isEnabled = connected && !busy
+        mon.switchRts.isEnabled = connected && !busy
+        mon.btnDump.isEnabled = connected && !busy
     }
 
     // ------------------------------------------------------------------ вспомогательное
