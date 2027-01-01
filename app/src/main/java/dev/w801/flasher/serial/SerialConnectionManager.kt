@@ -7,6 +7,7 @@ import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.MutableLiveData
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -23,6 +24,7 @@ class SerialConnectionManager private constructor(context: Context) {
     val serial = SerialConnection(appContext)
 
     private val activeOperation = AtomicReference<String?>(null)
+    val operationState = MutableLiveData<String?>(null)
     private val ownershipLock = Any()
     private var clientCount = 0
 
@@ -71,11 +73,14 @@ class SerialConnectionManager private constructor(context: Context) {
      */
     fun tryAcquireOperation(owner: String): Boolean {
         require(owner.isNotBlank()) { "Operation owner must not be blank" }
-        return activeOperation.compareAndSet(null, owner)
+        val acquired = activeOperation.compareAndSet(null, owner)
+        if (acquired) operationState.postValue(owner)
+        return acquired
     }
 
     fun releaseOperation(owner: String) {
         if (activeOperation.compareAndSet(owner, null)) {
+            operationState.postValue(null)
             synchronized(ownershipLock) {
                 if (clientCount == 0 && activeOperation.get() == null) serial.disconnect()
             }
