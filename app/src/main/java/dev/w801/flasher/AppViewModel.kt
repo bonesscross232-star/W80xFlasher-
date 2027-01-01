@@ -459,7 +459,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         userMessage.value = if (notices.isEmpty()) {
             "Файл «$name» выбран"
         } else {
-            "Внимание: ${notices.joinToString("; " )}".replace(" )", ")")
+            "Внимание: ${notices.joinToString("; ")}"
         }
     }
 
