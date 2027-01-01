@@ -75,8 +75,21 @@ int main(void)
 
     wm_log_info("W80x blinky: running lights (WM IoT SDK " CONFIG_BUILD_VERSION ")");
 
-    gpio = wm_drv_gpio_init("gpio");
-    if (gpio == NULL) {
+    /*
+     * GPIO инициализируется ещё до main(): wm_start() -> wm_soc_basic_init()
+     * уже вызвал wm_drv_gpio_init("gpio") (wm_soc_init.c SDK). Повторный вызов
+     * в main() обёртка вернёт NULL: ops->init отвечает WM_ERR_ALREADY_INITED,
+     * а обёртка трактует любой код, кроме WM_ERR_SUCCESS, как отказ — на плате
+     * это выглядело как «[E] blinky: gpio init failed» при полностью рабочем
+     * GPIO. Поэтому берём устройство через device tree и проверяем состояние —
+     * как пример SDK examples/peripheral/tft_lcd: если ещё не инициализировано,
+     * инициализируем сами; иначе просто используем готовое.
+     */
+    gpio = wm_dt_get_device_by_name("gpio");
+    if (gpio == NULL || gpio->state != WM_DEV_ST_INITED) {
+        gpio = wm_drv_gpio_init("gpio");
+    }
+    if (gpio == NULL || gpio->state != WM_DEV_ST_INITED) {
         wm_log_error("gpio init failed");
         goto idle;
     }
