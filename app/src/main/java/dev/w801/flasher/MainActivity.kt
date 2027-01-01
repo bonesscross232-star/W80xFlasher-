@@ -1,16 +1,29 @@
 package dev.w801.flasher
 
+import android.Manifest
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothManager
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.os.Build
 import android.os.Bundle
+import android.os.ParcelUuid
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.ListView
 import android.widget.PopupMenu
 import android.widget.Spinner
 import android.widget.TableRow
@@ -21,9 +34,10 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
 import dev.w801.flasher.databinding.ActivityMainBinding
+import dev.w801.flasher.net.BleConnection
+import dev.w801.flasher.net.ConnState
 import dev.w801.flasher.serial.DumpEngine
 import dev.w801.flasher.serial.FlashEngine
-import dev.w801.flasher.serial.SerialConnection
 import dev.w801.flasher.serial.W80xProtocol
 
 class MainActivity : AppCompatActivity() {
@@ -40,6 +54,16 @@ class MainActivity : AppCompatActivity() {
     private val filePicker = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri -> uri?.let { model.pickFile(it) } }
+
+    private val blePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        if (grants.values.all { it }) {
+            openBleScanDialog()
+        } else {
+            model.userMessage.value = "Для поиска Bluetooth-устройств нужны разрешения Bluetooth"
+        }
+    }
 
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -130,6 +154,25 @@ class MainActivity : AppCompatActivity() {
     private fun setupConnectionCard() {
         val card = binding.screenFlash
 
+        // тип подключения: USB — первичное программирование; Wi-Fi и Bluetooth —
+        // беспроводная связь с платой (прошивка-мост w80x_wireless_bridge, протокол WWB)
+        val connType = model.connectionType.value ?: ConnectionType.USB
+        card.chipGroupConnectionType.check(
+            when (connType) {
+                ConnectionType.USB -> R.id.chip_conn_usb
+                ConnectionType.WIFI -> R.id.chip_conn_wifi
+                ConnectionType.BLUETOOTH -> R.id.chip_conn_bluetooth
+            }
+        )
+        card.chipGroupConnectionType.setOnCheckedStateChangeListener { _, checkedIds ->
+            val t = when (checkedIds.firstOrNull()) {
+                R.id.chip_conn_wifi -> ConnectionType.WIFI
+                R.id.chip_conn_bluetooth -> ConnectionType.BLUETOOTH
+                else -> ConnectionType.USB
+            }
+            if (t != model.connectionType.value) model.setConnectionType(t)
+        }
+
         // выбор платы: от неё зависят лимит файла, кадр стирания и таблица LED.
         // Перенесён из блока прошивки — теперь первый пункт блока «Подключение».
         val boardLabels = Boards.ALL.map { it.displayName }
@@ -150,7 +193,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
             }
 
-        // скорость порта монитора
+        // скорость порта монитора (USB)
         setupIntSpinner(
             card.spinnerPortBaud,
             intArrayOf(115200, 230400, 460800, 921600),
@@ -171,18 +214,138 @@ class MainActivity : AppCompatActivity() {
 
         card.btnRefreshDevices.setOnClickListener { model.refreshDevices() }
 
+        // адрес платы для Wi-Fi (сохраняется между запусками)
+        card.editWifiHost.setText(model.wifiHost)
+
+        // выбор BLE-устройства открывает сканирование (сервис WWB UART)
+        card.btnBlePick.setOnClickListener { openBlePicker() }
+
         card.btnConnect.setOnClickListener {
-            if (model.serial.port == null) {
-                val items = model.devices.value ?: emptyList()
-                if (items.isEmpty()) {
-                    model.userMessage.value = "Нет USB-устройств. Подключите плату и нажмите «Обновить»."
-                    return@setOnClickListener
-                }
-                val pos = card.spinnerDevices.selectedItemPosition
-                val item = items.getOrNull(pos) ?: return@setOnClickListener
-                model.connect(item)
-            } else {
+            val type = model.connectionType.value ?: ConnectionType.USB
+            val connected = model.connectionReady()
+            if (connected) {
                 model.disconnect()
+                return@setOnClickListener
+            }
+            when (type) {
+                ConnectionType.USB -> {
+                    val items = model.devices.value ?: emptyList()
+                    if (items.isEmpty()) {
+                        model.userMessage.value =
+                            "Нет USB-устройств. Подключите плату и нажмите «Обновить»."
+                        return@setOnClickListener
+                    }
+                    val pos = card.spinnerDevices.selectedItemPosition
+                    val item = items.getOrNull(pos) ?: return@setOnClickListener
+                    model.connect(item)
+                }
+                ConnectionType.WIFI -> {
+                    model.connectWifi(card.editWifiHost.text?.toString() ?: "")
+                }
+                ConnectionType.BLUETOOTH -> {
+                    openBlePicker()
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ BLE: выбор устройства
+
+    /** Открыть выбор BLE-устройства, при необходимости запросив разрешения. */
+    private fun openBlePicker() {
+        val perms = if (Build.VERSION.SDK_INT >= 31) {
+            arrayOf(Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT)
+        } else {
+            arrayOf(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        val missing = perms.filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (missing.isEmpty()) openBleScanDialog() else blePermissionLauncher.launch(missing.toTypedArray())
+    }
+
+    private var bleScanDialog: android.app.AlertDialog? = null
+    private var bleScanner: android.bluetooth.le.BluetoothLeScanner? = null
+    private val bleScanResults = LinkedHashMap<String, Pair<BluetoothDevice, String>>()
+    private var bleScanAdapter: ArrayAdapter<String>? = null
+
+    /** Диалог сканирования: ищем устройства с сервисом «WWB UART» и подключаемся по выбору. */
+    @SuppressLint("MissingPermission")
+    private fun openBleScanDialog() {
+        val manager = getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+        val adapter = manager?.adapter
+        if (adapter == null) {
+            model.userMessage.value = "Bluetooth не поддерживается устройством"
+            return
+        }
+        if (!adapter.isEnabled) {
+            try {
+                startActivity(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+            } catch (_: Exception) {
+            }
+            model.userMessage.value = "Включите Bluetooth и попробуйте снова"
+            return
+        }
+        stopBleScan()
+        bleScanResults.clear()
+        val labels = ArrayList<String>()
+        bleScanAdapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
+        val list = ListView(this).apply {
+            this.adapter = bleScanAdapter
+            onItemClickListener = AdapterView.OnItemClickListener { _, _, position, _ ->
+                val entry = bleScanResults.values.toList().getOrNull(position) ?: return@OnItemClickListener
+                stopBleScan()
+                bleScanDialog?.dismiss()
+                model.connectBle(entry.first.address, entry.second)
+            }
+        }
+        bleScanDialog = android.app.AlertDialog.Builder(this)
+            .setTitle(getString(R.string.ble_scan_title))
+            .setMessage(getString(R.string.ble_scan_hint))
+            .setView(list)
+            .setNegativeButton(android.R.string.cancel) { _, _ -> stopBleScan() }
+            .setOnDismissListener { stopBleScan() }
+            .show()
+
+        val filters = listOf(
+            ScanFilter.Builder()
+                .setServiceUuid(ParcelUuid(BleConnection.SERVICE_UUID))
+                .build()
+        )
+        val settings = ScanSettings.Builder()
+            .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
+            .build()
+        try {
+            val scanner = adapter.bluetoothLeScanner
+            bleScanner = scanner
+            scanner?.startScan(filters, settings, bleScanCallback)
+        } catch (e: Exception) {
+            model.userMessage.value = "Не удалось начать сканирование: ${e.message}"
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun stopBleScan() {
+        try {
+            bleScanner?.stopScan(bleScanCallback)
+        } catch (_: Exception) {
+        }
+        bleScanner = null
+    }
+
+    private val bleScanCallback = object : ScanCallback() {
+        @SuppressLint("MissingPermission")
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            val device = result.device
+            val name = device.name ?: result.scanRecord?.deviceName ?: ""
+            runOnUiThread {
+                bleScanResults[device.address] = device to name
+                bleScanAdapter?.let { a ->
+                    a.clear()
+                    a.addAll(bleScanResults.values.map { (d, n) ->
+                        (n.ifBlank { "Без имени" }) + " · ${d.address}"
+                    })
+                }
             }
         }
     }
@@ -223,6 +386,8 @@ class MainActivity : AppCompatActivity() {
         card.btnFullErase.setOnClickListener { showFullEraseConfirmation() }
         card.btnLoadDemoFirmware.setOnClickListener { model.loadDemoFirmware() }
         card.btnWriteSecboot.setOnClickListener { showFirstBootConfirmation() }
+        // беспроводная связь — сводка о Wi-Fi/BLE и границах (первичное — USB)
+        card.btnWireless.setOnClickListener { showWirelessDialog() }
         // версия встроенного загрузчика SDK — строка в блоке «Первичное программирование»
         card.textBootloaderVersion.text =
             getString(R.string.bootloader_version_line, AppViewModel.BOOTLOADER_VERSION, AppViewModel.BOOTLOADER_SDK)
@@ -331,6 +496,24 @@ class MainActivity : AppCompatActivity() {
         updateButtons()
     }
 
+    /** Отражает выбранный тип подключения: подсказка, ввод адреса Wi-Fi, выбор BLE, RTS-контролы монитора. */
+    private fun renderConnectionType(type: ConnectionType) {
+        val flash = binding.screenFlash
+        val mon = binding.screenMonitor
+        flash.textWirelessHint.isVisible = type != ConnectionType.USB
+        flash.layoutWifiHost.isVisible = type == ConnectionType.WIFI
+        flash.btnBlePick.isVisible = type == ConnectionType.BLUETOOTH
+        flash.btnBlePick.text = if (model.bleDeviceAddress.isNotEmpty()) {
+            getString(R.string.ble_picked, model.bleDeviceName.ifBlank { model.bleDeviceAddress })
+        } else {
+            getString(R.string.btn_ble_pick)
+        }
+        // сброс по RTS существует только у USB-моста — для беспроводных скрываем
+        mon.switchRts.isVisible = type == ConnectionType.USB
+        mon.btnRtsReset.isVisible = type == ConnectionType.USB
+        updateButtons()
+    }
+
     private fun showFullEraseConfirmation() {
         val b = model.board.value ?: Boards.W801
         android.app.AlertDialog.Builder(this)
@@ -366,6 +549,28 @@ class MainActivity : AppCompatActivity() {
             )
             .setPositiveButton("Записать") { _, _ -> model.writeFirstBoot() }
             .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    /**
+     * Пояснение по кнопке «Беспроводная связь»: что доступно по Wi-Fi/BLE
+     * и почему первичное программирование остаётся за USB.
+     */
+    private fun showWirelessDialog() {
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Беспроводная связь")
+            .setMessage(
+                "Через Wi-Fi или Bluetooth доступны монитор/отладка платы, тест связи и прошивка " +
+                    "образов приложений (.img) по протоколу WWB.\n\n" +
+                    "Требуется плата с прошивкой беспроводного моста (firmware/w80x_wireless_bridge из " +
+                    "репозитория приложения) и OTA-совместимой таблицей разделов; протокол описан " +
+                    "в docs/wwb-protocol.md. Wi-Fi: введите адрес платы (по умолчанию 192.168.4.1:3333). " +
+                    "Bluetooth медленнее Wi-Fi.\n\n" +
+                    "Первичное программирование (загрузчик SDK и таблица разделов) и полное стирание " +
+                    "выполняются только по USB: ROM-загрузчик W80x принимает данные по UART, а стирание " +
+                    "затёрло бы работающий на плате мост. Составные .fls (загрузчик + таблица) — тоже по USB."
+            )
+            .setPositiveButton("Понятно", null)
             .show()
     }
 
@@ -425,6 +630,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         model.firmwareMode.observe(this) { mode -> renderFirmwareMode(mode) }
+        model.connectionType.observe(this) { t -> renderConnectionType(t) }
 
         model.devices.observe(this) { items ->
             val labels = if (items.isEmpty()) {
@@ -439,14 +645,15 @@ class MainActivity : AppCompatActivity() {
             flash.spinnerDevices.setSelection(if (sel >= 0) sel else 0)
         }
 
-        model.serialState.observe(this) { state ->
+        model.connState.observe(this) { state ->
             when (state) {
-                is SerialConnection.State.Connected -> {
-                    flash.textConnStatus.text = "Подключено: ${state.device} @ ${state.baud}"
+                is ConnState.Connected -> {
+                    flash.textConnStatus.text =
+                        "Подключено: ${state.target} ${state.detail}".trimEnd()
                     flash.btnConnect.text = getString(R.string.btn_disconnect)
-                    mon.textConnInfo.text = "${state.device} @ ${state.baud}"
+                    mon.textConnInfo.text = "${state.target} ${state.detail}".trimEnd()
                 }
-                is SerialConnection.State.Connecting -> {
+                is ConnState.Connecting -> {
                     flash.textConnStatus.text = getString(R.string.status_connecting)
                     flash.btnConnect.text = getString(R.string.btn_disconnect)
                     mon.textConnInfo.text = getString(R.string.status_connecting)
@@ -656,25 +863,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateButtons() {
-        val connected = model.serial.port != null
+        val connected = model.connectionReady()
         val running = model.flashRunning.value == true
         val dumping = model.dumpRunning.value == true
+        val usbSelected = model.connectionType.value == ConnectionType.USB
         val flash = binding.screenFlash
         val mon = binding.screenMonitor
 
-        // во время прошивания или приёма дампа операции исключают друг друга
+        // во время прошивания или приёма дампа операции исключают друг друга;
+        // при беспроводном типе USB-строки недоступны (кнопка «Подключить»
+        // активна, когда введён адрес Wi-Fi / выбрано BLE-устройство или
+        // соединение уже живо)
         flash.btnFlash.isEnabled = connected && !running && !dumping && model.selectedFile.value != null
         flash.btnTest.isEnabled = connected && !running && !dumping
         flash.btnFullErase.isEnabled = connected && !running && !dumping
-        flash.btnConnect.isEnabled = !running && !dumping
+        flash.btnConnect.isEnabled = when (model.connectionType.value ?: ConnectionType.USB) {
+            ConnectionType.WIFI -> !running && !dumping &&
+                    (connected || !flash.editWifiHost.text.isNullOrBlank())
+            ConnectionType.BLUETOOTH -> !running && !dumping &&
+                    (connected || model.bleDeviceAddress.isNotEmpty())
+            else -> !running && !dumping && (usbSelected || connected)
+        }
         flash.btnPickFile.isEnabled = !running && !dumping
         flash.btnLoadDemoFirmware.isEnabled = !running && !dumping
         flash.btnWriteSecboot.isEnabled = connected && !running && !dumping
         flash.btnReadFlash.isEnabled = false
+        flash.btnWireless.isEnabled = !running && !dumping
         flash.spinnerBoard.isEnabled = !running && !dumping
+        flash.spinnerDevices.isEnabled = usbSelected && !running && !dumping
+        flash.btnRefreshDevices.isEnabled = usbSelected && !running && !dumping
+        flash.spinnerPortBaud.isEnabled = usbSelected && !running && !dumping
         mon.btnSend.isEnabled = connected && !running && !dumping
-        mon.btnRtsReset.isEnabled = connected && !running && !dumping
-        mon.switchRts.isEnabled = connected && !running && !dumping
+        mon.btnRtsReset.isEnabled = connected && !running && !dumping && usbSelected
+        mon.switchRts.isEnabled = connected && !running && !dumping && usbSelected
         mon.btnDump.isEnabled = false
     }
 
