@@ -1,6 +1,6 @@
 # CH34x UART Link Stress Test — protocol v0.1
 
-Status: design baseline for the first implementation. This document does not claim that the firmware or Android test runner is already implemented.
+Status: first implementation in progress. The W801 board firmware builds successfully; Android LNK1 codec/parser and a UI-independent conservative test-engine scaffold are committed. The engine is not yet wired to a Foreground Service or UI, so screen-off/background operation is NOT implemented or accepted. Hardware protocol validation is still pending.
 
 ## Goal
 
@@ -68,7 +68,7 @@ The first Android implementation must offer only the conservative profile above;
 
 ### DATA payload
 
-The payload is deterministic for the tuple (test_id, sequence, byte_index). The exact generator is specified in the implementation alongside a shared test vector. This lets Android validate the content independently, not merely trust the CRC sent by the board.
+The payload is deterministic for the tuple (test_id, sequence, byte_index): `byte = (test_id + sequence * 31 + byte_index * 17 + (sequence >> 8)) & 0xFF`. Shared vector: `test_id=0x12345678`, `sequence=1`, `length=16` must produce `97 A8 B9 CA DB EC FD 0E 1F 30 41 52 63 74 85 96`. This lets Android validate the content independently, not merely trust the CRC sent by the board.
 
 ### ACK / NAK payload (4 bytes)
 
@@ -89,6 +89,12 @@ The header sequence must match the acknowledged sequence. ACK is sent only after
 - `u32 protocol_errors`
 
 The implementation must version this payload length explicitly and reject unknown lengths rather than silently misparse them.
+
+## Current implementation boundary
+
+- Implemented: LNK1 frame encoder, incremental byte-stream parser, header/payload CRC validation, deterministic payload validation, conservative START/ACK/NAK exchange, RESULT counter decoding, and a bounded text event report.
+- Not implemented yet: Android Foreground Service, notification Stop action, partial WakeLock ownership, persisted partial reports, Activity/ViewModel controls, screen-off/background acceptance, Android -> board bulk-data phase, full duplex, and adaptive profile progression.
+- The current engine pauses the monitor reader and owns the shared operation slot while it runs. It is a first integration scaffold, not yet a user-accessible or background-safe feature.
 
 ## Android background execution and screen-off requirement
 
