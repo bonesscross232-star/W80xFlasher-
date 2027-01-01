@@ -1,0 +1,6 @@
+        userMessage.value = if (notices.isEmpty()) {
+            "Файл «$name» выбран"
+        } else {
+            "Внимание: ${notices.joinToString("; ")}"
+        }
+    }
