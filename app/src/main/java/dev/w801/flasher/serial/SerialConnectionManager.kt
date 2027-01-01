@@ -77,7 +77,7 @@ class SerialConnectionManager private constructor(context: Context) {
     fun releaseOperation(owner: String) {
         if (activeOperation.compareAndSet(owner, null)) {
             synchronized(ownershipLock) {
-                if (clientCount == 0) serial.disconnect()
+                if (clientCount == 0 && activeOperation.get() == null) serial.disconnect()
             }
         }
     }
