@@ -34,7 +34,7 @@ byte = (test_id + sequence * 31 + i * 17 + (sequence >> 8)) & 0xff
 Shared vector (test_id=0x12345678, sequence=1, payload length=16):
 
 ```
-93 B4 C5 D6 E7 F8 09 1A 2B 3C 4D 5E 6F 80 91 A2
+97 A8 B9 CA DB EC FD 0E 1F 30 41 52 63 74 85 96
 ```
 
 All frame integers are little-endian. Header CRC is CRC16-CCITT/FALSE
