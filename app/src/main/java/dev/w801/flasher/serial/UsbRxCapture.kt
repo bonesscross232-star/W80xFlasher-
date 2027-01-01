@@ -60,9 +60,7 @@ class UsbRxCapture(
     private val usbChunks = AtomicLong(0)
     private val usbBytes = AtomicLong(0)
 
-    // Статистика чанков: размер → количество
     private val sizeHist = HashMap<Int, Long>()
-    // Пробелы между чанками (мс) для max/avg
     private var gapCount = 0L
     private var gapSumMs = 0L
     private var gapMaxMs = 0L
@@ -70,6 +68,10 @@ class UsbRxCapture(
     private var firstChunkAt = 0L
     private var hexLinesLogged = 0
     private var readerLabel = "unknown"
+
+    /** OutputStream, доступный callback'у onChunk (один захват — один поток записи). */
+    @Volatile
+    private var outputHolder: OutputStream? = null
 
     private fun log(line: String) {
         sink("[${SystemClock.elapsedRealtime()} ms] $line")
@@ -91,10 +93,14 @@ class UsbRxCapture(
         var output: OutputStream? = null
         try {
             output = openOutput()
+            outputHolder = output
+
             if (sendDumpTrigger) {
                 val trigger = "dump\r".toByteArray(Charsets.US_ASCII)
-                log("TX trigger: ${trigger.size} bytes HEX=" +
-                    trigger.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) })
+                log(
+                    "TX trigger: ${trigger.size} bytes HEX=" +
+                        trigger.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) }
+                )
                 conn.write(trigger)
             } else {
                 log("TX trigger: не отправляется (сырой захват без dump)")
@@ -107,27 +113,22 @@ class UsbRxCapture(
             var lastEmit = 0L
             var lastDataAt = start
             var gotAny = false
-
-            // Читаем байты через ByteSource, но собираем их обратно в
-            // «логические» чанки по callback onChunk — там же статистика.
-            // Здесь только ждём данные и пишем уже накопленное в файл
-            // через onChunk; цикл нужен, чтобы coroutine могла отмениться
-            // и чтобы сработал idle-stop.
             val rd = reader!!
+
+            // readByte() только «съедает» очередь, чтобы она не росла;
+            // запись в файл и статистика — в onChunk.
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val b = rd.readByte(200)
                 val now = SystemClock.elapsedRealtime()
                 if (b >= 0) {
-                    // Байт уже учтён в onChunk (файл + статистика).
-                    // readByte лишь «съедает» очередь, чтобы она не росла.
                     gotAny = true
                     lastDataAt = now
                 } else {
                     if (!gotAny && now - start >= FIRST_BYTE_TIMEOUT_MS) {
                         throw CaptureException(
                             "Нет данных от порта за ${FIRST_BYTE_TIMEOUT_MS / 1000} с " +
-                                "(проверьте, что прошивка в режиме Ready и отправлена команда dump)"
+                                "(проверьте прошивку read_flash_test и готовность к dump)"
                         )
                     }
                     if (gotAny && now - lastDataAt >= IDLE_STOP_MS) {
@@ -157,13 +158,13 @@ class UsbRxCapture(
                 output.flush()
                 output.close()
                 output = null
+                outputHolder = null
             } catch (e: IOException) {
                 throw CaptureException("Ошибка записи файла: ${e.message}")
             }
 
             val total = usbBytes.get()
-            val report = buildReport(total)
-            log(report)
+            log(buildReport(total))
             onProgress(
                 CaptureProgress(
                     Phase.DONE,
@@ -174,14 +175,17 @@ class UsbRxCapture(
             )
             return total
         } catch (e: CancellationException) {
+            outputHolder = null
             closeAndDelete(output, deleteOutput)
             onProgress(CaptureProgress(Phase.CANCELED, "Захват отменён"))
             throw e
         } catch (e: CaptureException) {
+            outputHolder = null
             closeAndDelete(output, deleteOutput)
             onProgress(CaptureProgress(Phase.FAILED, e.message ?: "Ошибка захвата"))
             throw e
         } catch (e: Exception) {
+            outputHolder = null
             closeAndDelete(output, deleteOutput)
             onProgress(CaptureProgress(Phase.FAILED, e.message ?: "Ошибка захвата"))
             throw CaptureException(e.message ?: "Ошибка захвата")
@@ -195,12 +199,11 @@ class UsbRxCapture(
         conn.pauseReader()
 
         val onChunk: (ByteArray, Int) -> Unit = { bytes, count ->
-            if (count <= 0) return@let
+            if (count <= 0) return@onChunk
             val now = SystemClock.elapsedRealtime()
             val n = usbChunks.incrementAndGet()
             usbBytes.addAndGet(count.toLong())
 
-            // gaps
             if (lastChunkAt > 0L) {
                 val gap = now - lastChunkAt
                 gapCount++
@@ -211,10 +214,8 @@ class UsbRxCapture(
             }
             lastChunkAt = now
 
-            // histogram
             sizeHist[count] = (sizeHist[count] ?: 0L) + 1L
 
-            // limited HEX log of early chunks (useful to see BEGIN magic)
             if (hexLinesLogged < MAX_HEX_LOG_LINES) {
                 hexLinesLogged++
                 val shown = minOf(count, HEX_PREVIEW)
@@ -225,16 +226,10 @@ class UsbRxCapture(
                 log("USB RX #$n: $count bytes HEX=$hex$more")
             }
 
-            // write to file — must not throw into reader thread
             try {
-                // file write happens from the consumer side via a side channel;
-                // here we only record; actual write is done in the suspend loop
-                // by draining… but we need the bytes. Store last chunk for write.
-                // Simpler: write from onChunk under lock into the current output.
-                // Output is set after begin(); use a holder.
                 outputHolder?.write(bytes, 0, count)
             } catch (_: Exception) {
-                // will surface on next progress / idle
+                // ошибка записи проявится при flush/close
             }
         }
 
@@ -248,10 +243,6 @@ class UsbRxCapture(
         }
         log("USB RX capture started, reader=$readerLabel")
     }
-
-    /** OutputStream, доступный callback'у onChunk (один захват — один поток записи). */
-    @Volatile
-    private var outputHolder: OutputStream? = null
 
     private fun finish() {
         try {
@@ -287,7 +278,9 @@ class UsbRxCapture(
             val wall = lastChunkAt - firstChunkAt
             val rate = if (wall > 0) total * 1000 / wall else 0
             sb.appendLine("wall time (first→last chunk): ${wall} ms")
-            sb.appendLine("avg rate: $rate B/s (~${rate * 10 / 1152} % of 115200 baud payload)")
+            sb.appendLine(
+                "avg rate: $rate B/s (~${rate * 10 / 1152} % of 115200 baud payload)"
+            )
         }
         if (gapCount > 0) {
             sb.appendLine(
@@ -296,113 +289,10 @@ class UsbRxCapture(
             )
         }
         sb.appendLine("chunk size histogram (size → count):")
-        val sizes = sizeHist.keys.sorted()
-        for (s in sizes) {
+        for (s in sizeHist.keys.sorted()) {
             sb.appendLine("  $s → ${sizeHist[s]}")
         }
-        // quick WDMP BEGIN check
         sb.appendLine("(см. первые HEX-строки выше: magic WDMP = 57 44 4D 50)")
         return sb.toString().trimEnd()
-    }
-
-    // Переопределяем openOutput path so onChunk can write.
-    // capture() sets outputHolder after openOutput().
-    suspend fun captureWithHolder(
-        openOutput: () -> OutputStream,
-        deleteOutput: () -> Unit,
-        sendDumpTrigger: Boolean = true
-    ): Long {
-        begin()
-        var output: OutputStream? = null
-        try {
-            output = openOutput()
-            outputHolder = output
-            if (sendDumpTrigger) {
-                val trigger = "dump\r".toByteArray(Charsets.US_ASCII)
-                log("TX trigger: ${trigger.size} bytes HEX=" +
-                    trigger.joinToString(" ") { "%02X".format(it.toInt() and 0xFF) })
-                conn.write(trigger)
-            } else {
-                log("TX trigger: не отправляется")
-            }
-            onProgress(CaptureProgress(Phase.RUNNING, "Ожидание данных…"))
-            log("Читатель: $readerLabel — жду первый чанк (до ${FIRST_BYTE_TIMEOUT_MS / 1000} с)")
-
-            val start = SystemClock.elapsedRealtime()
-            var lastEmit = 0L
-            var lastDataAt = start
-            var gotAny = false
-            val rd = reader!!
-
-            while (true) {
-                currentCoroutineContext().ensureActive()
-                val b = rd.readByte(200)
-                val now = SystemClock.elapsedRealtime()
-                if (b >= 0) {
-                    gotAny = true
-                    lastDataAt = now
-                } else {
-                    if (!gotAny && now - start >= FIRST_BYTE_TIMEOUT_MS) {
-                        throw CaptureException(
-                            "Нет данных от порта за ${FIRST_BYTE_TIMEOUT_MS / 1000} с " +
-                                "(проверьте прошивку read_flash_test и готовность к dump)"
-                        )
-                    }
-                    if (gotAny && now - lastDataAt >= IDLE_STOP_MS) {
-                        log("Тишина ${IDLE_STOP_MS} мс — завершаю захват")
-                        break
-                    }
-                }
-                if (now - lastEmit >= PROGRESS_INTERVAL_MS) {
-                    lastEmit = now
-                    val done = usbBytes.get()
-                    val elapsed = (now - start).coerceAtLeast(1)
-                    val speed = if (done > 0) done * 1000 / elapsed else 0
-                    onProgress(
-                        CaptureProgress(
-                            Phase.RUNNING, "Захват…",
-                            bytesDone = done, chunks = usbChunks.get(), speedBps = speed
-                        )
-                    )
-                }
-            }
-
-            try {
-                output.flush()
-                output.close()
-                output = null
-                outputHolder = null
-            } catch (e: IOException) {
-                throw CaptureException("Ошибка записи файла: ${e.message}")
-            }
-
-            val total = usbBytes.get()
-            log(buildReport(total))
-            onProgress(
-                CaptureProgress(
-                    Phase.DONE,
-                    "Захват завершён: $total байт, ${usbChunks.get()} чанков",
-                    bytesDone = total, chunks = usbChunks.get()
-                )
-            )
-            return total
-        } catch (e: CancellationException) {
-            outputHolder = null
-            closeAndDelete(output, deleteOutput)
-            onProgress(CaptureProgress(Phase.CANCELED, "Захват отменён"))
-            throw e
-        } catch (e: CaptureException) {
-            outputHolder = null
-            closeAndDelete(output, deleteOutput)
-            onProgress(CaptureProgress(Phase.FAILED, e.message ?: "Ошибка захвата"))
-            throw e
-        } catch (e: Exception) {
-            outputHolder = null
-            closeAndDelete(output, deleteOutput)
-            onProgress(CaptureProgress(Phase.FAILED, e.message ?: "Ошибка захвата"))
-            throw CaptureException(e.message ?: "Ошибка захвата")
-        } finally {
-            finish()
-        }
     }
 }
