@@ -128,14 +128,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     private val flashBuf = StringBuilder()
 
     init {
+        connectionManager.acquireClient()
         serial.addListener(this)
         serial.rtsInverted = invertRts
     }
 
     override fun onCleared() {
-        // USB ownership belongs to the process-wide manager, not this UI model.
-        // A foreground service may still be using the same connection.
+        // The service (if active) keeps its own manager client reference.
         serial.removeListener(this)
+        connectionManager.releaseClient()
     }
 
     // ------------------------------------------------------------ настройки
@@ -599,8 +600,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
                 } catch (_: Exception) {
                 }
                 flashRunning.postValue(false)
-                connectionManager.releaseOperation(operationOwner)
             }
+        }.also { job ->
+            // Completion callback also runs if the ViewModel scope was already
+            // cancelled before the coroutine body could enter its try/finally.
+            job.invokeOnCompletion { connectionManager.releaseOperation(operationOwner) }
         }
     }
 
@@ -657,8 +661,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
                 logFlash("ОШИБКА приёма дампа: ${e.message}")
             } finally {
                 dumpRunning.postValue(false)
-                connectionManager.releaseOperation(operationOwner)
             }
+        }.also { job ->
+            job.invokeOnCompletion { connectionManager.releaseOperation(operationOwner) }
         }
     }
 
