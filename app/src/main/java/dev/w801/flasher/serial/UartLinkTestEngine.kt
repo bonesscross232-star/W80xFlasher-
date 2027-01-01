@@ -1,0 +1,279 @@
+package dev.w801.flasher.serial
+
+import android.content.Context
+import java.io.IOException
+import java.util.ArrayDeque
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
+
+/**
+ * First Android-side LNK1 runner.
+ *
+ * It takes exclusive ownership of the shared USB-UART operation slot, pauses
+ * the monitor reader, resets the board so HELLO cannot be missed, and runs the
+ * conservative 115200/16-byte/20-ms/10-s profile. The class is intentionally
+ * UI-independent so a ForegroundService can own it in the next integration step.
+ *
+ * IMPORTANT: this class alone is not yet a screen-off/background implementation.
+ */
+class UartLinkTestEngine(context: Context) {
+    interface Listener {
+        fun onProgress(progress: Progress)
+        fun onFinished(result: Result)
+    }
+
+    data class Progress(
+        val phase: String,
+        val elapsedMs: Long,
+        val bytesReceived: Long,
+        val validFrames: Long,
+        val crcErrors: Long,
+        val missingFrames: Long,
+        val duplicateFrames: Long,
+        val lastSequence: Long,
+        val message: String
+    )
+
+    data class Result(
+        val success: Boolean,
+        val canceled: Boolean,
+        val message: String,
+        val testId: Long,
+        val durationMs: Long,
+        val bytesReceived: Long,
+        val validFrames: Long,
+        val crcErrors: Long,
+        val missingFrames: Long,
+        val duplicateFrames: Long,
+        val retries: Long,
+        val boardCounters: UartLinkProtocol.Counters?,
+        val report: String
+    )
+
+    private val manager = SerialConnectionManager.get(context.applicationContext)
+    private val serial = manager.serial
+    private val cancelRequested = AtomicBoolean(false)
+    @Volatile private var worker: Thread? = null
+    @Volatile private var listener: Listener? = null
+
+    fun start(listener: Listener): Boolean {
+        if (worker?.isAlive == true) return false
+        if (!manager.tryAcquireOperation(OPERATION)) return false
+        if (serial.port == null) {
+            manager.releaseOperation(OPERATION)
+            return false
+        }
+        this.listener = listener
+        cancelRequested.set(false)
+        worker = thread(name = "w80x-uart-link-test", priority = Thread.NORM_PRIORITY + 1) {
+            execute()
+        }
+        return true
+    }
+
+    fun stop() {
+        cancelRequested.set(true)
+    }
+
+    private fun execute() {
+        val began = System.currentTimeMillis()
+        val testId = (System.nanoTime() and 0xFFFFFFFFL).let { if (it == 0L) 1L else it }
+        val parser = UartLinkProtocol.Parser()
+        val frames = ArrayDeque<UartLinkProtocol.Frame>()
+        var reader: PortReader? = null
+        var success = false
+        var canceled = false
+        var message = "Тест не завершён"
+        var bytesReceived = 0L
+        var validFrames = 0L
+        var missing = 0L
+        var duplicates = 0L
+        var lastSequence = 0L
+        var retries = 0L
+        var boardCounters: UartLinkProtocol.Counters? = null
+        val events = StringBuilder()
+        fun log(line: String) {
+            if (events.length < MAX_REPORT_CHARS) events.append(line).append('\n')
+        }
+        fun progress(phase: String, text: String) {
+            listener?.onProgress(
+                Progress(
+                    phase, System.currentTimeMillis() - began, bytesReceived,
+                    validFrames, parser.badHeaders + parser.badPayloads,
+                    missing, duplicates, lastSequence, text
+                )
+            )
+        }
+
+        try {
+            serial.pauseReader()
+            val port = serial.port ?: throw IOException("USB-UART порт закрыт")
+            reader = PortReader(port, threaded = true)
+
+            // Reboot while the dedicated reader is already active; HELLO is not lost.
+            serial.setRts(true)
+            Thread.sleep(120)
+            serial.setRts(false)
+            progress("WAIT_HELLO", "Сброс платы, ожидание LNK1 HELLO")
+            val hello = awaitFrame(reader, parser, frames, 8_000, began) { bytesReceived += it }
+                ?: throw IOException("Не получен HELLO от платы за 8 секунд")
+            if (hello.type != UartLinkProtocol.Type.HELLO || hello.payload.isNotEmpty()) {
+                throw IOException("Неожиданный первый кадр: ${hello.type}")
+            }
+            log("HELLO received; test_id will be 0x${testId.toString(16)}")
+
+            val start = UartLinkProtocol.Frame(
+                UartLinkProtocol.Type.START, 0, testId, 0, UartLinkProtocol.startPayload()
+            )
+            serial.write(UartLinkProtocol.encode(start))
+            progress("WAIT_STARTED", "Профиль отправлен, ожидание подтверждения")
+            val started = awaitMatching(reader, parser, frames, 3_000, began, testId) { bytesReceived += it }
+            if (started.type != UartLinkProtocol.Type.STARTED ||
+                !started.payload.contentEquals(UartLinkProtocol.startPayload())) {
+                throw IOException("Плата не подтвердила параметры теста (STARTED)")
+            }
+            log("STARTED: 115200 baud, payload=16, interval=20ms, duration=10000ms")
+            progress("RUNNING", "Приём и проверка данных W801 → Android")
+
+            val deadline = System.currentTimeMillis() + 16_000
+            var resultSeen = false
+            while (!cancelRequested.get() && System.currentTimeMillis() < deadline) {
+                val frame = readNext(reader, parser, frames, 250) { bytesReceived += it } ?: continue
+                if (frame.testId != testId) {
+                    log("IGNORED frame with unexpected test_id=0x${frame.testId.toString(16)}")
+                    continue
+                }
+                when (frame.type) {
+                    UartLinkProtocol.Type.DATA -> {
+                        val expected = UartLinkProtocol.expectedPattern(testId, frame.sequence, frame.payload.size)
+                        val patternOk = frame.payload.contentEquals(expected)
+                        val sequenceOk = frame.sequence == lastSequence + 1L ||
+                            (frame.sequence <= lastSequence && frame.sequence > 0L)
+                        if (!patternOk || !sequenceOk || frame.payload.size != 16) {
+                            if (frame.sequence > lastSequence + 1L) missing += frame.sequence - lastSequence - 1L
+                            if (frame.sequence <= lastSequence) duplicates++
+                            serial.write(UartLinkProtocol.encode(UartLinkProtocol.Frame(
+                                UartLinkProtocol.Type.NAK, 0, testId, frame.sequence,
+                                UartLinkProtocol.sequencePayload(frame.sequence)
+                            )))
+                            retries++
+                            log("NAK seq=${frame.sequence}; patternOk=$patternOk; sequenceOk=$sequenceOk; len=${frame.payload.size}")
+                        } else {
+                            if (frame.sequence == lastSequence + 1L) {
+                                lastSequence = frame.sequence
+                                validFrames++
+                            } else {
+                                duplicates++
+                            }
+                            serial.write(UartLinkProtocol.encode(UartLinkProtocol.Frame(
+                                UartLinkProtocol.Type.ACK, 0, testId, frame.sequence,
+                                UartLinkProtocol.sequencePayload(frame.sequence)
+                            )))
+                        }
+                    }
+                    UartLinkProtocol.Type.STATUS, UartLinkProtocol.Type.RESULT -> {
+                        boardCounters = UartLinkProtocol.decodeCounters(frame.payload)
+                        if (frame.type == UartLinkProtocol.Type.RESULT) {
+                            resultSeen = true
+                            log("RESULT received; boardCountersValid=${boardCounters != null}")
+                        }
+                    }
+                    UartLinkProtocol.Type.ERROR -> {
+                        val code = if (frame.payload.size >= 4) UartLinkProtocol.u32(frame.payload, 0) else -1
+                        throw IOException("Ошибка платы ERROR code=$code seq=${frame.sequence}")
+                    }
+                    else -> log("Unexpected frame ${frame.type} seq=${frame.sequence}")
+                }
+                progress("RUNNING", "Принято кадров: $validFrames; последний sequence: $lastSequence")
+                if (resultSeen) break
+            }
+
+            canceled = cancelRequested.get()
+            if (canceled) {
+                try {
+                    serial.write(UartLinkProtocol.encode(UartLinkProtocol.Frame(
+                        UartLinkProtocol.Type.STOP, 0, testId, 0, byteArrayOf()
+                    )))
+                } catch (_: Exception) {}
+                message = "Тест остановлен пользователем"
+            } else if (resultSeen && validFrames > 0) {
+                success = true
+                message = "Тестовый обмен завершён; получен RESULT платы"
+            } else {
+                throw IOException("Не получен итоговый RESULT платы до тайм-аута")
+            }
+        } catch (e: Exception) {
+            canceled = cancelRequested.get()
+            message = if (canceled) "Тест остановлен пользователем" else (e.message ?: e.javaClass.simpleName)
+            log("ERROR: $message")
+        } finally {
+            try { reader?.close() } catch (_: Exception) {}
+            try { serial.resumeReader() } catch (_: Exception) {}
+            manager.releaseOperation(OPERATION)
+            val elapsed = System.currentTimeMillis() - began
+            val crcErrors = parser.badHeaders + parser.badPayloads
+            log("SUMMARY success=$success canceled=$canceled elapsed_ms=$elapsed bytes=$bytesReceived frames=$validFrames crc_errors=$crcErrors missing=$missing duplicates=$duplicates retries=$retries last_seq=$lastSequence")
+            boardCounters?.let { log("BOARD counters: $it") }
+            val result = Result(
+                success, canceled, message, testId, elapsed, bytesReceived, validFrames,
+                crcErrors, missing, duplicates, retries, boardCounters, events.toString()
+            )
+            progress(if (success) "DONE" else if (canceled) "CANCELED" else "FAILED", message)
+            listener?.onFinished(result)
+            worker = null
+        }
+    }
+
+    private fun awaitFrame(
+        reader: PortReader,
+        parser: UartLinkProtocol.Parser,
+        frames: ArrayDeque<UartLinkProtocol.Frame>,
+        timeoutMs: Long,
+        began: Long,
+        onBytes: (Long) -> Unit
+    ): UartLinkProtocol.Frame? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!cancelRequested.get() && System.currentTimeMillis() < deadline) {
+            readNext(reader, parser, frames, 100, onBytes)?.let { return it }
+        }
+        return null
+    }
+
+    private fun awaitMatching(
+        reader: PortReader,
+        parser: UartLinkProtocol.Parser,
+        frames: ArrayDeque<UartLinkProtocol.Frame>,
+        timeoutMs: Long,
+        began: Long,
+        testId: Long,
+        onBytes: (Long) -> Unit
+    ): UartLinkProtocol.Frame {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (!cancelRequested.get() && System.currentTimeMillis() < deadline) {
+            val frame = readNext(reader, parser, frames, 100, onBytes) ?: continue
+            if (frame.testId == testId) return frame
+        }
+        throw IOException("Тайм-аут ожидания STARTED")
+    }
+
+    private fun readNext(
+        reader: PortReader,
+        parser: UartLinkProtocol.Parser,
+        frames: ArrayDeque<UartLinkProtocol.Frame>,
+        timeoutMs: Int,
+        onBytes: (Long) -> Unit
+    ): UartLinkProtocol.Frame? {
+        if (frames.isNotEmpty()) return frames.removeFirst()
+        val first = reader.readByte(timeoutMs)
+        if (first < 0) return null
+        val parsed = parser.feed(byteArrayOf(first.toByte()))
+        onBytes(1)
+        frames.addAll(parsed)
+        return if (frames.isEmpty()) null else frames.removeFirst()
+    }
+
+    companion object {
+        private const val OPERATION = "UART link stress test"
+        private const val MAX_REPORT_CHARS = 32 * 1024
+    }
+}
