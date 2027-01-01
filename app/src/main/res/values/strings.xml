@@ -58,7 +58,7 @@
 
     <!-- Приём дампа Flash -->
     <string name="btn_dump">Дамп</string>
-    <string name="dump_under_development">Полный дамп Flash — в разработке. Функция временно отключена до завершения проверки.</string>
+    <string name="dump_under_development">Сохранить полную копию Flash в BIN. На плате должна быть запущена тестовая прошивка read_flash_test.</string>
     <string name="btn_dump_cancel">Отмена</string>
     <string name="btn_dump_dismiss">Скрыть</string>
 

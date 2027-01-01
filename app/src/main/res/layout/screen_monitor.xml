@@ -92,8 +92,7 @@
             android:textSize="11sp"
             android:paddingLeft="2dp"
             android:paddingRight="2dp"
-            android:text="@string/btn_dump"
-            android:enabled="false" />
+            android:text="@string/btn_dump" />
     </LinearLayout>
 
     <TextView

@@ -41,6 +41,10 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.OpenDocument()
     ) { uri -> uri?.let { model.pickFile(it) } }
 
+    private val dumpFilePicker = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri -> uri?.let { model.startDump(it) } }
+
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (UsbManager.ACTION_USB_DEVICE_DETACHED == intent.action) {
@@ -68,6 +72,7 @@ class MainActivity : AppCompatActivity() {
         setupFlashCard()
         setupMonitorCard()
         observeModel()
+        updateButtons()
 
         ContextCompat.registerReceiver(
             this, detachReceiver,
@@ -394,9 +399,16 @@ class MainActivity : AppCompatActivity() {
         card.btnRtsReset.setOnClickListener { model.pulseReset() }
         card.switchRts.setOnCheckedChangeListener { _, checked -> model.setRtsHold(checked) }
 
-        // Кнопка дампа оставлена в интерфейсе, но отключена до завершения
-        // аппаратной проверки WDMP и включения функции в следующем релизе.
-        // во время приёма — отменить (CAN + удаление частичного файла),
+        card.btnDump.setOnClickListener {
+            if (model.serial.port == null) {
+                model.userMessage.value = "Сначала подключитесь к плате"
+                return@setOnClickListener
+            }
+            val board = model.board.value ?: Boards.W801
+            dumpFilePicker.launch(board.id.uppercase() + "-flash-dump.bin")
+        }
+
+        // Во время приёма — отменить (CAN + удаление частичного файла),
         // после терминальной фазы — скрыть строку результата
         card.btnDumpCancel.setOnClickListener {
             if (model.dumpRunning.value == true) model.cancelDump()
@@ -675,7 +687,7 @@ class MainActivity : AppCompatActivity() {
         mon.btnSend.isEnabled = connected && !running && !dumping
         mon.btnRtsReset.isEnabled = connected && !running && !dumping
         mon.switchRts.isEnabled = connected && !running && !dumping
-        mon.btnDump.isEnabled = false
+        mon.btnDump.isEnabled = connected && !running && !dumping
     }
 
     // ------------------------------------------------------------------ вспомогательное
