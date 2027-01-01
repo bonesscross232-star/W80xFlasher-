@@ -56,13 +56,26 @@ class MainActivity : AppCompatActivity() {
         observeModel()
         updateButtons()
 
-        // если приложение открылось подключением платы (USB_DEVICE_ATTACHED)
-        model.refreshDevices()
+        // Android may launch this Activity from USB_DEVICE_ATTACHED.
+        if (intent?.action == "android.hardware.usb.action.USB_DEVICE_ATTACHED") {
+            model.handleUsbDeviceAttached()
+        } else {
+            model.refreshDevices()
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        model.refreshDevices()
+        // Also retry after returning from Android's USB mode/permission UI.
+        model.refreshDevices(autoReconnect = true)
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == "android.hardware.usb.action.USB_DEVICE_ATTACHED") {
+            model.handleUsbDeviceAttached()
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -660,6 +673,10 @@ class MainActivity : AppCompatActivity() {
         mon.btnRtsReset.isEnabled = connected && !busy
         mon.switchRts.isEnabled = connected && !busy
         mon.btnDump.isEnabled = connected && !busy
+
+        // Clearing the terminal during a port-owning operation can erase
+        // useful diagnostics. Keep Dump Cancel enabled so the user can stop it.
+        mon.btnClear.isEnabled = !busy
     }
 
     // ------------------------------------------------------------------ вспомогательное
