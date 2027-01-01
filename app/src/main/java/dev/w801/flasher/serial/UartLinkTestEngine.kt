@@ -147,23 +147,25 @@ class UartLinkTestEngine(context: Context) {
                     UartLinkProtocol.Type.DATA -> {
                         val expected = UartLinkProtocol.expectedPattern(testId, frame.sequence, frame.payload.size)
                         val patternOk = frame.payload.contentEquals(expected)
-                        val sequenceOk = frame.sequence == lastSequence + 1L ||
-                            (frame.sequence <= lastSequence && frame.sequence > 0L)
-                        if (!patternOk || !sequenceOk || frame.payload.size != 16) {
-                            if (frame.sequence > lastSequence + 1L) missing += frame.sequence - lastSequence - 1L
-                            if (frame.sequence <= lastSequence) duplicates++
+                        val isNext = frame.sequence == lastSequence + 1L
+                        val isDuplicate = frame.sequence in 1L..lastSequence
+                        if (!patternOk || frame.payload.size != 16 || (!isNext && !isDuplicate && frame.sequence <= lastSequence)) {
                             serial.write(UartLinkProtocol.encode(UartLinkProtocol.Frame(
                                 UartLinkProtocol.Type.NAK, 0, testId, frame.sequence,
                                 UartLinkProtocol.sequencePayload(frame.sequence)
                             )))
                             retries++
-                            log("NAK seq=${frame.sequence}; patternOk=$patternOk; sequenceOk=$sequenceOk; len=${frame.payload.size}")
+                            log("NAK seq=${frame.sequence}; patternOk=$patternOk; len=${frame.payload.size}")
                         } else {
-                            if (frame.sequence == lastSequence + 1L) {
+                            if (frame.sequence > lastSequence + 1L) {
+                                missing += frame.sequence - lastSequence - 1L
+                                log("SEQUENCE GAP: expected=${lastSequence + 1L}, received=${frame.sequence}")
+                            }
+                            if (isDuplicate) {
+                                duplicates++
+                            } else {
                                 lastSequence = frame.sequence
                                 validFrames++
-                            } else {
-                                duplicates++
                             }
                             serial.write(UartLinkProtocol.encode(UartLinkProtocol.Frame(
                                 UartLinkProtocol.Type.ACK, 0, testId, frame.sequence,
