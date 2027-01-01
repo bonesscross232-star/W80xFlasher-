@@ -2,6 +2,7 @@
 # read_flash_test (тест чтения Flash / WDMP-дамп) и w80x_blinky (демо-мигалка,
 # та же самая, что встроена в APK — там её собирает workflow build-apk.yml).
 # Этот workflow — по требованию: отдельный чип, проверка сборки, артефакты.
+# Экшены — на Node 24 (checkout@v7, setup-python@v7, upload-artifact@v7).
 name: Build Firmware
 
 on:
@@ -52,10 +53,10 @@ jobs:
 
     steps:
       - name: Получить исходники проекта
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Получить официальный WM IoT SDK v2.4-rc
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: winnermicro/wm_iot_sdk
           ref: cf963cdaf9e44a12e02cb9c86f848b4060c530cf
@@ -67,7 +68,7 @@ jobs:
           sudo apt-get install -y build-essential ninja-build libncurses5 libncursesw5
 
       - name: Установить Python и инструменты SDK
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.11"
 
@@ -160,7 +161,7 @@ jobs:
           ls -lh "$DIST_PATH"
 
       - name: Загрузить готовую прошивку
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.project || 'w80x_blinky' }}-${{ inputs.soc || 'w800' }}-${{ github.run_number }}
           path: firmware-dist/*
