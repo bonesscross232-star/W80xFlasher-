@@ -26,6 +26,7 @@ import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Действие второго блока вкладки «Прошивка»: заголовок блока интерактивный,
@@ -128,6 +129,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
 
     private val flashBuf = StringBuilder()
 
+    // Prevent duplicate permission requests while USB is being re-enumerated.
+    private val autoConnectPending = AtomicBoolean(false)
+    @Volatile private var userDisconnected = false
+
     init {
         connectionManager.acquireClient()
         serial.addListener(this)
@@ -197,15 +202,54 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
 
     // ------------------------------------------------------------ устройства
 
-    fun refreshDevices() {
+    /**
+     * Refresh the USB device list. When autoReconnect is requested, reconnect
+     * only to the VID/PID pair explicitly selected by the user before.
+     * A few short retries cover Android's delayed USB re-enumeration after
+     * changing the phone's USB mode.
+     */
+    fun refreshDevices(autoReconnect: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
-            val items = (try {
-                serial.listDrivers()
-            } catch (_: Exception) {
-                emptyList()
-            }).map { DeviceItem(it, serial.deviceName(it.device)) }
+            var items: List<DeviceItem> = emptyList()
+            for (attempt in 0..3) {
+                items = (try {
+                    serial.listDrivers()
+                } catch (_: Exception) {
+                    emptyList()
+                }).map { DeviceItem(it, serial.deviceName(it.device)) }
+
+                if (items.isNotEmpty() || !autoReconnect || attempt == 3) break
+                delay(250)
+            }
             devices.postValue(items)
+            if (autoReconnect) tryAutoReconnect(items)
         }
+    }
+
+    /** Called for Android's USB_DEVICE_ATTACHED activity intent. */
+    fun handleUsbDeviceAttached() {
+        userDisconnected = false
+        refreshDevices(autoReconnect = true)
+    }
+
+    private fun tryAutoReconnect(items: List<DeviceItem>) {
+        if (userDisconnected || serial.port != null ||
+            serialState.value is SerialConnection.State.Connecting ||
+            connectionManager.currentOperation() != null
+        ) return
+
+        val vendorId = prefs.getInt("last_usb_vendor_id", -1)
+        val productId = prefs.getInt("last_usb_product_id", -1)
+        if (vendorId < 0 || productId < 0) return
+
+        val item = items.firstOrNull {
+            it.driver.device.vendorId == vendorId &&
+                it.driver.device.productId == productId
+        } ?: return
+
+        if (!autoConnectPending.compareAndSet(false, true)) return
+        serial.rtsInverted = invertRts
+        serial.requestConnect(item.driver, monitorBaud)
     }
 
     fun connect(item: DeviceItem) {
@@ -213,6 +257,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             userMessage.value = "Порт занят операцией: ${connectionManager.currentOperation()}"
             return
         }
+        userDisconnected = false
+        prefs.edit()
+            .putInt("last_usb_vendor_id", item.driver.device.vendorId)
+            .putInt("last_usb_product_id", item.driver.device.productId)
+            .apply()
+        autoConnectPending.set(true)
         serial.rtsInverted = invertRts
         serial.requestConnect(item.driver, monitorBaud)
     }
@@ -222,6 +272,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             userMessage.value = "Нельзя отключить порт во время операции: ${connectionManager.currentOperation()}"
             return
         }
+        userDisconnected = true
+        autoConnectPending.set(false)
         serial.disconnect()
     }
 
@@ -761,8 +813,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
 
     override fun onSerialStateChanged(state: SerialConnection.State) {
         serialState.postValue(state)
+        if (state is SerialConnection.State.Connected ||
+            state == SerialConnection.State.Disconnected
+        ) {
+            autoConnectPending.set(false)
+        }
         if (state == SerialConnection.State.Disconnected) {
-            // Обновляем список устройств и при отключении USB, и при ручном disconnect.
+            // Refresh the list after detach; reconnect is triggered by the
+            // subsequent USB attach intent or Activity resume.
             refreshDevices()
         }
     }
