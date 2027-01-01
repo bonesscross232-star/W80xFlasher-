@@ -23,6 +23,8 @@ class SerialConnectionManager private constructor(context: Context) {
     val serial = SerialConnection(appContext)
 
     private val activeOperation = AtomicReference<String?>(null)
+    private val ownershipLock = Any()
+    private var clientCount = 0
 
     private val detachReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
@@ -42,6 +44,25 @@ class SerialConnectionManager private constructor(context: Context) {
             IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
+    }
+
+    /**
+     * Keep the shared connection alive while a UI model or service needs it.
+     * Each acquireClient() must be paired with releaseClient().
+     */
+    fun acquireClient() {
+        synchronized(ownershipLock) {
+            clientCount++
+        }
+    }
+
+    fun releaseClient() {
+        synchronized(ownershipLock) {
+            if (clientCount > 0) clientCount--
+            if (clientCount == 0 && activeOperation.get() == null) {
+                serial.disconnect()
+            }
+        }
     }
 
     /**
