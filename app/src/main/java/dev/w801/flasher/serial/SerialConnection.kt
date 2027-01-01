@@ -17,6 +17,7 @@ import com.hoho.android.usbserial.driver.UsbSerialPort
 import com.hoho.android.usbserial.driver.UsbSerialProber
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.thread
 
@@ -58,7 +59,56 @@ class SerialConnection(private val context: Context) {
         private const val PRODUCT_CH9102 = 0x55D3
     }
 
+    /**
+     * Legacy single-listener hook. New lifecycle owners should use addListener()
+     * so an Activity/ViewModel and a foreground service can observe one port
+     * without replacing each other's callbacks.
+     */
+    @Volatile
     var listener: Listener? = null
+
+    private val observers = CopyOnWriteArraySet<Listener>()
+
+    fun addListener(observer: Listener) {
+        observers.add(observer)
+    }
+
+    fun removeListener(observer: Listener) {
+        observers.remove(observer)
+    }
+
+    private fun notifySerialData(data: ByteArray) {
+        listener?.let { primary ->
+            try { primary.onSerialData(data) } catch (_: Exception) {}
+        }
+        observers.forEach { observer ->
+            if (observer !== listener) {
+                try { observer.onSerialData(data) } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun notifySerialStateChanged(state: State) {
+        listener?.let { primary ->
+            try { primary.onSerialStateChanged(state) } catch (_: Exception) {}
+        }
+        observers.forEach { observer ->
+            if (observer !== listener) {
+                try { observer.onSerialStateChanged(state) } catch (_: Exception) {}
+            }
+        }
+    }
+
+    private fun notifySerialError(message: String) {
+        listener?.let { primary ->
+            try { primary.onSerialError(message) } catch (_: Exception) {}
+        }
+        observers.forEach { observer ->
+            if (observer !== listener) {
+                try { observer.onSerialError(message) } catch (_: Exception) {}
+            }
+        }
+    }
 
     /** Инверсия полярности RTS (для плат, где схема сброса отличается). */
     @Volatile
@@ -122,14 +172,14 @@ class SerialConnection(private val context: Context) {
     fun requestConnect(driver: UsbSerialDriver, baud: Int) {
         val device = driver.device
         if (port != null) {
-            listener?.onSerialError("Порт уже открыт — сначала отключитесь")
+            notifySerialError("Порт уже открыт — сначала отключитесь")
             return
         }
         if (usbManager.hasPermission(device)) {
             openPort(driver, baud)
             return
         }
-        listener?.onSerialStateChanged(State.Connecting(deviceName(device)))
+        notifySerialStateChanged(State.Connecting(deviceName(device)))
 
         val intent = Intent(ACTION_USB_PERMISSION).setPackage(context.packageName)
         val flags = if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
@@ -145,8 +195,8 @@ class SerialConnection(private val context: Context) {
                 if (received.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
                     openPort(driver, baud)
                 } else {
-                    listener?.onSerialStateChanged(State.Disconnected)
-                    listener?.onSerialError("Доступ к USB-устройству не выдан")
+                    notifySerialStateChanged(State.Disconnected)
+                    notifySerialError("Доступ к USB-устройству не выдан")
                 }
             }
         }
@@ -161,8 +211,8 @@ class SerialConnection(private val context: Context) {
         val device = driver.device
         val connection = usbManager.openDevice(device)
         if (connection == null) {
-            listener?.onSerialError("Не удалось открыть USB-устройство (openDevice = null)")
-            listener?.onSerialStateChanged(State.Disconnected)
+            notifySerialError("Не удалось открыть USB-устройство (openDevice = null)")
+            notifySerialStateChanged(State.Disconnected)
             return
         }
         try {
@@ -183,14 +233,14 @@ class SerialConnection(private val context: Context) {
             currentBaud = baud
             startReader()
 
-            listener?.onSerialStateChanged(State.Connected(deviceName(device), baud))
+            notifySerialStateChanged(State.Connected(deviceName(device), baud))
         } catch (e: Exception) {
-            listener?.onSerialError("Ошибка открытия порта: ${e.message}")
+            notifySerialError("Ошибка открытия порта: ${e.message}")
             try {
                 connection.close()
             } catch (_: Exception) {
             }
-            listener?.onSerialStateChanged(State.Disconnected)
+            notifySerialStateChanged(State.Disconnected)
         }
     }
 
@@ -219,7 +269,7 @@ class SerialConnection(private val context: Context) {
             } catch (_: Exception) {
             }
         }
-        listener?.onSerialStateChanged(State.Disconnected)
+        notifySerialStateChanged(State.Disconnected)
     }
 
     // ------------------------------------------------------------------ поток чтения (монитор)
@@ -278,7 +328,7 @@ class SerialConnection(private val context: Context) {
                             // Callback тоже входит в критическую секцию:
                             // pauseReader() не вернётся, пока последний пакет
                             // монитора не будет передан владельцу UI.
-                            listener?.onSerialData(buf.copyOf(n))
+                            notifySerialData(buf.copyOf(n))
                         }
                     }
                 }
@@ -298,8 +348,8 @@ class SerialConnection(private val context: Context) {
                         }
                     }
                     usbConnection = null
-                    listener?.onSerialError("Соединение потеряно: ${e.message}")
-                    listener?.onSerialStateChanged(State.Disconnected)
+                    notifySerialError("Соединение потеряно: ${e.message}")
+                    notifySerialStateChanged(State.Disconnected)
                 }
                 return
             }
