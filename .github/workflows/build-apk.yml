@@ -1,4 +1,4 @@
-# CI: сборка Release и Debug APK через GitHub Actions.
+# CI: сборка Release APK через GitHub Actions.
 #
 # Особенности:
 #  - Все экшены — на Node 24 (checkout@v7, setup-java@v6, setup-gradle@v6,
@@ -19,8 +19,6 @@
 #    (-PfirmwareAssetsRequired=true); локальная debug-сборка без них
 #    собирается с предупреждением (см. README).
 #  - Release-APK подписывается постоянным ключом из GitHub Secrets.
-#  - Debug-APK подписан debug-ключом и ставится на устройство сразу
-#    (artifact W80xFlasher-Debug-APK).
 name: Build APK
 
 on:
@@ -38,7 +36,7 @@ concurrency:
 
 jobs:
   build:
-    name: Сборка W80xFlasher (Release + Debug)
+    name: Сборка W80xFlasher (Release)
     runs-on: ubuntu-22.04
     env:
       SDK_PATH: ${{ github.workspace }}/wm_iot_sdk
@@ -130,19 +128,12 @@ jobs:
             echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
           fi
 
-      - name: Сборка Debug и Release APK
+      - name: Сборка Release APK
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: gradle assembleDebug assembleRelease -PfirmwareAssetsRequired=true --stacktrace
-
-      - name: Загрузить Debug APK в Artifacts
-        uses: actions/upload-artifact@v7
-        with:
-          name: W80xFlasher-Debug-APK
-          path: app/build/outputs/apk/debug/*.apk
-          retention-days: 14
+        run: gradle assembleRelease -PfirmwareAssetsRequired=true --stacktrace
 
       - name: Загрузить Release APK в Artifacts
         uses: actions/upload-artifact@v7
