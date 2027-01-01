@@ -90,6 +90,42 @@ The header sequence must match the acknowledged sequence. ACK is sent only after
 
 The implementation must version this payload length explicitly and reject unknown lengths rather than silently misparse them.
 
+## Android background execution and screen-off requirement
+
+**A test that has been started must continue while the display is off, the phone is locked, the app is in the background, and the Activity is not visible.** This is a core acceptance requirement, not a later optimization.
+
+### Runtime architecture
+
+- Run the test engine and continuous USB/UART reader in a dedicated Android `Foreground Service`; neither may depend on the Activity, visible screen, selected tab, or UI lifecycle.
+- Inspect the project's actual `targetSdk`, compile SDK, and manifest before choosing foreground-service declarations. On Android versions/target SDKs that require it, declare the appropriate `connectedDevice` foreground-service type and its associated permissions. Do not blindly add permissions without checking the project's SDK configuration and current platform requirements.
+- Request notification permission where required by the Android version. Show an ongoing notification while the test runs, including current phase, baud rate, progress or elapsed time, and a Stop action.
+- Keep authoritative test state in a service-owned engine/repository. The Activity observes that state when visible; rotating the screen or navigating between tabs must not restart or interrupt the test.
+- Use a `PARTIAL_WAKE_LOCK` only for the active test so the CPU can continue processing while the display remains off. Acquire it when the run actually starts and release it on success, failure, cancellation, USB detach, or service shutdown. Never use a screen-bright wake lock.
+- Keep the USB connection, permission, endpoint/serial reader, and protocol parser owned by the service or a service-owned connection component. Do not close the port merely because the Activity is paused or destroyed.
+- The notification Stop action must request a protocol STOP when possible, finalize counters/report, close resources, release the wake lock, and stop the service.
+
+### Recovery and diagnostics
+
+- Persist bounded diagnostic events and counters during the run, not only at normal completion. A process kill or unexpected service death must not silently erase all evidence.
+- Save a partial report on USB detach, reader failure, protocol timeout, or service shutdown. Include the last valid sequence, both sides' latest available counters, first error, and bounded RAW HEX around the failure.
+- On USB detach, stop the test safely, mark the result as interrupted, preserve the report, release the wake lock, and update the notification/UI. Do not wait indefinitely for a reconnect.
+- When the app is opened again, restore the latest known test state/report from persisted data; never pretend that an interrupted run completed successfully.
+- Handle notification permission denial and foreground-service start restrictions explicitly. Explain to the user if the test cannot be started in background mode.
+
+### Screen-off acceptance tests
+
+The Android implementation is not complete until all of these are checked on a real phone:
+
+1. Start the 10-second test, turn the screen off, and verify completion and report persistence.
+2. Run the 5-minute profile with the screen off and phone locked; verify counters continue changing and the final result is complete.
+3. Put the app in the background and switch between other apps without interrupting the run.
+4. Reopen the app and verify that live/final state matches the service-owned state.
+5. Disconnect USB during a run; verify a partial report is saved and the UI clearly reports interruption.
+6. Rotate the device during a run; verify the selected test and reader remain active.
+7. Repeat after explicitly checking the phone manufacturer's battery/background restrictions.
+
+A foreground service and partial wake lock prevent ordinary Activity/display lifecycle suspension, but they cannot guarantee that every phone manufacturer keeps a USB host port powered under every battery-management policy. USB detach, service death, and reader stalls must therefore be detected and reported; real-device testing is mandatory.
+
 ## Logging and evidence
 
 ### Android short result
@@ -116,7 +152,7 @@ Keep counters in RAM during binary traffic. Never insert human-readable log line
 ## Test progression
 
 1. Run the conservative 10-second profile at 115200 baud.
-2. Repeat the identical profile for 5 minutes.
+2. Repeat the identical profile for 5 minutes, including with the Android screen off and app backgrounded.
 3. Change only payload size while keeping baud, interval, and duration fixed.
 4. Change only interval/baud in separate experiments.
 5. Test Android -> board payload direction separately.
