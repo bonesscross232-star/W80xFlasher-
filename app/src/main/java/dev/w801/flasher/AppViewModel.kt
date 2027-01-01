@@ -11,6 +11,10 @@ import androidx.lifecycle.LiveData
 import androidx.lifecycle.MutableLiveData
 import androidx.lifecycle.viewModelScope
 import com.hoho.android.usbserial.driver.UsbSerialDriver
+import dev.w801.flasher.net.BleConnection
+import dev.w801.flasher.net.ConnState
+import dev.w801.flasher.net.WifiConnection
+import dev.w801.flasher.net.WirelessFlashEngine
 import dev.w801.flasher.serial.DumpEngine
 import dev.w801.flasher.serial.FlashEngine
 import dev.w801.flasher.serial.SerialConnection
@@ -34,15 +38,17 @@ import java.util.Locale
 enum class FirmwareMode { FLASH, ERASE, READ }
 
 /**
- * Тип подключения к плате: USB (UART-мост) — работает сейчас; Wi-Fi и
- * Bluetooth — беспроводная прошивка и отладка, в разработке
- * (ветка feature/wifi-bluetooth).
+ * Тип подключения к плате: USB (UART-мост) — первичное программирование;
+ * Wi-Fi и Bluetooth — беспроводная связь с платой, работающей под прошивкой
+ * беспроводного моста (firmware/w80x_wireless_bridge, протокол WWB —
+ * docs/wwb-protocol.md).
  */
 enum class ConnectionType { USB, WIFI, BLUETOOTH }
 
 /**
- * Общая ViewModel: владеет USB-соединением, логом монитора, настройками и
- * задачами прошивки и приёма дампа (переживает поворот экрана).
+ * Общая ViewModel: владеет соединениями всех транспортов (USB, Wi-Fi, BLE),
+ * логом монитора, настройками и задачами прошивки и приёма дампа
+ * (переживает поворот экрана).
  */
 class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.Listener {
 
@@ -94,6 +100,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     }
 
     val serial = SerialConnection(app)
+
+    /** Wi-Fi-транспорт (TCP) к прошивке беспроводного моста. */
+    val wifi = WifiConnection()
+
+    /** BLE-транспорт (GATT, сервис WWB UART) к прошивке беспроводного моста. */
+    val ble = BleConnection(app)
+
     private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     /** Выбранная плата (W801/W806) — определяет лимит файла, кадр стирания и LED-таблицу. */
@@ -102,11 +115,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     /** Выбранное действие второго блока вкладки «Прошивка» (сохраняется между запусками). */
     val firmwareMode = MutableLiveData(firmwareModeFromPrefs(prefs.getString("fw_mode", null)))
 
-    /** Выбранный тип подключения: USB работает; Wi-Fi/Bluetooth — заготовка (сохраняется между запусками). */
+    /** Выбранный тип подключения (сохраняется между запусками); активен один транспорт. */
     val connectionType = MutableLiveData(connectionTypeFromPrefs(prefs.getString("conn_type", null)))
 
+    /** Последний введённый адрес Wi-Fi-платы (host[:port], сохраняется). */
+    var wifiHost: String = prefs.getString("wifi_host", "192.168.4.1") ?: "192.168.4.1"
+        private set
+
+    /** Выбранное BLE-устройство (адрес и имя, сохраняются между запусками). */
+    var bleDeviceAddress: String = prefs.getString("ble_addr", null) ?: ""
+        private set
+    var bleDeviceName: String = prefs.getString("ble_name", null) ?: ""
+        private set
+
     val devices = MutableLiveData<List<DeviceItem>>(emptyList())
-    val serialState = MutableLiveData<SerialConnection.State>(SerialConnection.State.Disconnected)
+
+    /** Состояние активного соединения (любой транспорт, см. [ConnState]). */
+    val connState = MutableLiveData<ConnState>(ConnState.Disconnected)
     val monitorText = MutableLiveData("")
     val flashLog = MutableLiveData("")
     val flashProgress = MutableLiveData<FlashEngine.FlashProgress?>(null)
@@ -141,10 +166,34 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     init {
         serial.listener = this
         serial.rtsInverted = invertRts
+        wifi.listener = object : WifiConnection.Listener {
+            override fun onSerialData(data: ByteArray) = onTransportData(data)
+
+            override fun onStateChanged(state: ConnState) {
+                if (connectionType.value == ConnectionType.WIFI) connState.postValue(state)
+            }
+
+            override fun onError(message: String) {
+                userMessage.postValue(message)
+            }
+        }
+        ble.listener = object : BleConnection.Listener {
+            override fun onSerialData(data: ByteArray) = onTransportData(data)
+
+            override fun onStateChanged(state: ConnState) {
+                if (connectionType.value == ConnectionType.BLUETOOTH) connState.postValue(state)
+            }
+
+            override fun onError(message: String) {
+                userMessage.postValue(message)
+            }
+        }
     }
 
     override fun onCleared() {
         serial.disconnect()
+        wifi.disconnect()
+        ble.disconnect()
     }
 
     // ------------------------------------------------------------ настройки
@@ -157,7 +206,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     fun setMonitorBaud(baud: Int) {
         monitorBaud = baud
         prefs.edit().putInt("monitor_baud", baud).apply()
-        if (serial.port != null && flashJob?.isActive != true && dumpJob?.isActive != true) {
+        if (connectionType.value == ConnectionType.USB &&
+            serial.port != null && flashJob?.isActive != true && dumpJob?.isActive != true
+        ) {
             viewModelScope.launch(Dispatchers.IO) {
                 try {
                     serial.setBaud(baud)
@@ -186,11 +237,63 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         firmwareMode.value = mode
     }
 
-    /** Сменить тип подключения (USB сейчас; Wi-Fi/Bluetooth — в разработке). */
+    /** Сменить тип подключения; активен один транспорт — прочие отключаются. */
     fun setConnectionType(type: ConnectionType) {
         if (connectionType.value == type) return
         prefs.edit().putString("conn_type", type.name).apply()
         connectionType.value = type
+        when (type) {
+            ConnectionType.USB -> {
+                wifi.disconnect()
+                ble.disconnect()
+            }
+            ConnectionType.WIFI -> {
+                serial.disconnect()
+                ble.disconnect()
+            }
+            ConnectionType.BLUETOOTH -> {
+                serial.disconnect()
+                wifi.disconnect()
+            }
+        }
+        // пересчёт состояния для нового активного транспорта
+        val stillConnected = when (type) {
+            ConnectionType.USB -> serial.port != null
+            ConnectionType.WIFI -> wifi.isConnected()
+            ConnectionType.BLUETOOTH -> ble.isConnected()
+        }
+        if (!stillConnected) connState.value = ConnState.Disconnected
+    }
+
+    /** Живо ли соединение активного типа подключения. */
+    fun connectionReady(): Boolean = when (connectionType.value) {
+        ConnectionType.USB -> serial.port != null
+        ConnectionType.WIFI -> wifi.isConnected()
+        ConnectionType.BLUETOOTH -> ble.isConnected()
+        null -> false
+    }
+
+    /** Запомнить и разобрать адрес Wi-Fi-платы: host[:port] (порт по умолчанию 3333). */
+    fun connectWifi(host: String) {
+        val trimmed = host.trim()
+        wifiHost = trimmed
+        prefs.edit().putString("wifi_host", trimmed).apply()
+        var h = trimmed
+        var port = WifiConnection.DEFAULT_PORT
+        val idx = trimmed.lastIndexOf(':')
+        if (idx > 0) {
+            val portPart = trimmed.substring(idx + 1)
+            val parsed = portPart.toIntOrNull()
+            if (parsed != null && parsed in 1..65535) {
+                h = trimmed.substring(0, idx)
+                port = parsed
+            }
+        }
+        if (h.isBlank()) {
+            userMessage.value = "Введите адрес платы (например, 192.168.4.1)"
+            return
+        }
+        wifi.connect(h, port)
     }
 
     fun selectBoard(id: String) {
@@ -227,7 +330,22 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         serial.requestConnect(item.driver, monitorBaud)
     }
 
-    fun disconnect() = serial.disconnect()
+    fun disconnect() {
+        serial.disconnect()
+        wifi.disconnect()
+        ble.disconnect()
+    }
+
+    /** Подключиться к BLE-устройству из диалога сканирования (адрес запоминается). */
+    fun connectBle(address: String, name: String?) {
+        bleDeviceAddress = address
+        bleDeviceName = name ?: ""
+        prefs.edit()
+            .putString("ble_addr", address)
+            .putString("ble_name", bleDeviceName)
+            .apply()
+        ble.connect(address, name)
+    }
 
     // ------------------------------------------------------------ файл прошивки
 
@@ -341,7 +459,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         userMessage.value = if (notices.isEmpty()) {
             "Файл «$name» выбран"
         } else {
-            "Внимание: ${notices.joinToString("; ")}"
+            "Внимание: ${notices.joinToString("; " )}"
         }
     }
 
@@ -353,8 +471,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             userMessage.value = "Сначала выберите файл прошивки"
             return
         }
-        if (serial.port == null) {
+        if (!connectionReady()) {
             userMessage.value = "Сначала подключитесь к плате"
+            return
+        }
+        if (connectionType.value != ConnectionType.USB) {
+            flashWireless(f)
             return
         }
         if (flashJob?.isActive == true) return
@@ -374,9 +496,100 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         }
     }
 
+    /**
+     * Беспроводная прошивка (WWB): образ записывается в OTA-окно платы
+     * и применяется secboot после перезагрузки. Поддерживаются только
+     * одиночные образы приложений (.img): составные .fls (загрузчик,
+     * таблица разделов) и полное стирание — по USB.
+     */
+    private fun flashWireless(f: SelectedFile) {
+        val b = board.value ?: Boards.W801
+        val structure = try {
+            openStream(f)().use { scanImageSections(it) }
+        } catch (e: Exception) {
+            userMessage.value = "Не удалось прочитать файл: ${e.message}"
+            return
+        }
+        val header = structure.firstHeader
+        if (header == null || structure.sections != 1 || !header.isApp) {
+            userMessage.value =
+                "По Wi-Fi/Bluetooth прошиваются только образы приложений (.img, одиночная секция). " +
+                    "Составные .fls (загрузчик + таблица) записываются по USB"
+            return
+        }
+        if (flashJob?.isActive == true) return
+        if (dumpJob?.isActive == true) {
+            userMessage.value = "Дождитесь окончания приёма дампа"
+            return
+        }
+        if (f.targetBoardId != null && f.targetBoardId != b.id) {
+            userMessage.value = "Образ предназначен для другой платы. Загрузите демо-прошивку заново."
+            return
+        }
+        if (eraseBeforeFlash) {
+            logFlash("Стирание перед OTA-прошивкой не используется: платформа стирает OTA-окно сама")
+        }
+        startWirelessEngine { engine ->
+            logFlash("=== Плата: ${b.displayName} — ${b.chipLine} ===")
+            logFlash("=== Беспроводное прошивание (WWB): ${f.name} (${formatSize(f.size)}) ===")
+            engine.flashFile(openStream(f), f.size)
+        }
+    }
+
+    /** Запустить сценарий движка WWB над активным беспроводным транспортом. */
+    private fun startWirelessEngine(action: suspend (WirelessFlashEngine) -> Unit) {
+        val transport = when (connectionType.value) {
+            ConnectionType.WIFI -> wifi
+            ConnectionType.BLUETOOTH -> ble
+            else -> null
+        }
+        if (transport == null) {
+            userMessage.value = "Для этого типа подключения беспроводная прошивка недоступна"
+            return
+        }
+        if (flashJob?.isActive == true) return
+        flashRunning.value = true
+        flashJob = viewModelScope.launch(Dispatchers.IO) {
+            val engine = WirelessFlashEngine(
+                transport,
+                ::logFlash,
+                { p -> flashProgress.postValue(p) },
+                ::onWirelessConsole
+            )
+            try {
+                action(engine)
+            } catch (e: WirelessFlashEngine.WwbException) {
+                logFlash("ОШИБКА: ${e.message}")
+                flashProgress.postValue(
+                    FlashEngine.FlashProgress(FlashEngine.Phase.FAILED, e.message ?: "")
+                )
+            } catch (e: CancellationException) {
+                logFlash("Прошивание прервано")
+                flashProgress.postValue(
+                    FlashEngine.FlashProgress(FlashEngine.Phase.FAILED, "Прервано пользователем")
+                )
+            } catch (e: Exception) {
+                logFlash("ОШИБКА: ${e.message}")
+                flashProgress.postValue(
+                    FlashEngine.FlashProgress(FlashEngine.Phase.FAILED, e.message ?: "")
+                )
+            } finally {
+                flashRunning.postValue(false)
+            }
+        }
+    }
+
     fun testConnection() {
-        if (serial.port == null) {
+        if (!connectionReady()) {
             userMessage.value = "Сначала подключитесь к плате"
+            return
+        }
+        if (connectionType.value != ConnectionType.USB) {
+            startWirelessEngine { engine ->
+                logFlash("=== Тест беспроводной связи (WWB) ===")
+                val line = engine.testConnection()
+                logFlash("Тест пройден: $line")
+            }
             return
         }
         if (flashJob?.isActive == true) return
@@ -393,8 +606,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
 
     /** Полное стирание Flash отдельной операцией, без выбора файла прошивки. */
     fun fullErase() {
-        if (serial.port == null) {
+        if (!connectionReady()) {
             userMessage.value = "Сначала подключитесь к плате"
+            return
+        }
+        if (connectionType.value != ConnectionType.USB) {
+            userMessage.value =
+                "Полное стирание по Wi-Fi/Bluetooth недоступно: оно затёрло бы работающий на плате мост. " +
+                    "Используйте USB"
             return
         }
         if (flashJob?.isActive == true) return
@@ -443,8 +662,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
      * (раздел app @0x800F000).
      */
     fun writeFirstBoot() {
-        if (serial.port == null) {
+        if (!connectionReady()) {
             userMessage.value = "Сначала подключитесь к плате"
+            return
+        }
+        if (connectionType.value != ConnectionType.USB) {
+            userMessage.value =
+                "Первичное программирование выполняется только по USB: до записи загрузчика " +
+                    "у платы ещё нет беспроводного интерфейса"
             return
         }
         if (flashJob?.isActive == true) return
@@ -622,8 +847,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
      * поточно; при ошибке или отмене частичный файл удаляется.
      */
     fun startDump(uri: Uri) {
-        if (serial.port == null) {
+        if (!connectionReady()) {
             userMessage.value = "Сначала подключитесь к плате"
+            return
+        }
+        if (connectionType.value != ConnectionType.USB) {
+            userMessage.value =
+                "Приём дампа по Wi-Fi/Bluetooth будет добавлен позже (протокол WDMP работает по USB)"
             return
         }
         if (flashJob?.isActive == true) {
@@ -679,7 +909,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
 
     fun sendMonitorText(text: String, ending: String) {
         if (text.isEmpty()) return
-        if (serial.port == null) {
+        if (!connectionReady()) {
             userMessage.value = "Порт не подключён"
             return
         }
@@ -690,7 +920,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         val payload = (text + ending).toByteArray(Charsets.UTF_8)
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                serial.write(payload)
+                when (connectionType.value) {
+                    ConnectionType.WIFI -> wifi.write(payload)
+                    ConnectionType.BLUETOOTH -> ble.write(payload)
+                    else -> serial.write(payload)
+                }
                 appendMonitor("» $text\n")
             } catch (e: Exception) {
                 userMessage.postValue("Ошибка отправки: ${e.message}")
@@ -699,8 +933,12 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     }
 
     fun pulseReset() {
-        if (serial.port == null) {
+        if (!connectionReady()) {
             userMessage.value = "Порт не подключён"
+            return
+        }
+        if (connectionType.value != ConnectionType.USB) {
+            userMessage.value = "Аппаратный сброс (RTS) доступен только при USB-подключении"
             return
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -712,6 +950,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     }
 
     fun setRtsHold(hold: Boolean) {
+        if (connectionType.value != ConnectionType.USB) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 serial.setRts(hold)
@@ -725,24 +964,43 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
         monitorText.value = ""
     }
 
-    // ------------------------------------------------------------ SerialConnection.Listener
+    // ------------------------------------------------------------ данные и состояние транспорта
 
-    override fun onSerialData(data: ByteArray) {
-        // во время прошивки лог пишет движок, сырые байты не дублируем;
-        // во время приёма дампа портом тоже владеет движок
+    /**
+     * Входящие байты любого транспорта (USB/Wi-Fi): очистка и вывод в монитор.
+     * Во время прошивки/дампа портом владеет движок — сырые байты не дублируем.
+     */
+    private fun onTransportData(data: ByteArray) {
         if (flashJob?.isActive == true || dumpJob?.isActive == true) return
-        val decoded = String(data, Charsets.UTF_8).replace("\r", "")
+        appendMonitor(cleanMonitor(String(data, Charsets.UTF_8).replace("\r", "")))
+    }
+
+    /** Консоль платы, обёрнутая протоколом WWB во время беспроводной прошивки. */
+    private fun onWirelessConsole(text: String) {
+        appendMonitor(cleanMonitor(text.replace("\r", "")))
+    }
+
+    /** Очистка текста монитора: непечатные байты — в '·'. */
+    private fun cleanMonitor(decoded: String): String {
         val clean = StringBuilder(decoded.length)
         for (ch in decoded) {
             clean.append(
                 if (ch == '\n' || ch == '\t' || (ch in ' ' .. '~') || ch >= '\u00a0') ch else '·'
             )
         }
-        appendMonitor(clean.toString())
+        return clean.toString()
     }
 
+    override fun onSerialData(data: ByteArray) = onTransportData(data)
+
     override fun onSerialStateChanged(state: SerialConnection.State) {
-        serialState.postValue(state)
+        if (connectionType.value != ConnectionType.USB) return
+        val mapped = when (state) {
+            is SerialConnection.State.Connected -> ConnState.Connected(state.device, "@ ${state.baud}")
+            is SerialConnection.State.Connecting -> ConnState.Connecting(state.device)
+            is SerialConnection.State.Disconnected -> ConnState.Disconnected
+        }
+        connState.postValue(mapped)
     }
 
     override fun onSerialError(message: String) {
