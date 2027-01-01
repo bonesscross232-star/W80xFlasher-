@@ -30,6 +30,51 @@
                     android:textAppearance="?attr/textAppearanceTitleMedium"
                     android:textStyle="bold" />
 
+                <!-- Тип подключения: USB (UART-мост) работает сейчас; Wi-Fi и Bluetooth —
+                     заготовка под беспроводную прошивку и отладку (ветка feature/wifi-bluetooth).
+                     При беспроводном типе USB-строки блока отключает updateButtons(). -->
+                <com.google.android.material.chip.ChipGroup
+                    android:id="@+id/chip_group_connection_type"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    app:selectionRequired="true"
+                    app:singleSelection="true">
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chip_conn_usb"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:checked="true"
+                        android:text="@string/conn_type_usb" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chip_conn_wifi"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/conn_type_wifi" />
+
+                    <com.google.android.material.chip.Chip
+                        android:id="@+id/chip_conn_bluetooth"
+                        style="@style/Widget.Material3.Chip.Filter"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/conn_type_bluetooth" />
+                </com.google.android.material.chip.ChipGroup>
+
+                <!-- Показывается только при выбранном Wi-Fi/Bluetooth -->
+                <TextView
+                    android:id="@+id/text_wireless_hint"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:text="@string/wireless_conn_hint"
+                    android:textAppearance="?attr/textAppearanceBodySmall"
+                    android:textColor="?attr/colorOnSurfaceVariant"
+                    android:visibility="gone" />
+
                 <!-- Выбор платы: от неё зависят лимит файла, кадр стирания и таблица LED.
                      Перенесён из блока прошивки; теперь — первый пункт блока «Подключение». -->
                 <LinearLayout
@@ -436,6 +481,24 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
                     android:text="@string/btn_write_secboot" />
+
+                <!-- Беспроводная связь: вход в разрабатываемые Wi-Fi/Bluetooth-прошивку и отладку -->
+                <Button
+                    android:id="@+id/btn_wireless"
+                    style="?attr/materialButtonOutlinedStyle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:text="@string/btn_wireless" />
+
+                <TextView
+                    android:id="@+id/text_wireless_note"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="@string/wireless_note"
+                    android:textAppearance="?attr/textAppearanceBodySmall"
+                    android:textColor="?attr/colorOnSurfaceVariant" />
 
                 <TextView
                     android:id="@+id/text_secboot_warning"

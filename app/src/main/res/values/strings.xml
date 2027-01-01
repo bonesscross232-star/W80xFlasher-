@@ -10,6 +10,10 @@
     <string name="port_baud_label">Скорость порта</string>
     <string name="status_disconnected">Не подключено</string>
     <string name="status_connecting">Подключение…</string>
+    <string name="conn_type_usb">USB</string>
+    <string name="conn_type_wifi">Wi-Fi</string>
+    <string name="conn_type_bluetooth">Bluetooth</string>
+    <string name="wireless_conn_hint">Беспроводное подключение — в разработке; пока доступен только USB.</string>
 
     <!-- Второй блок: выбор действия по нажатию на заголовок -->
     <string name="firmware_mode_flash">Прошивка</string>
@@ -48,6 +52,8 @@
     <string name="btn_load_demo_firmware">Загрузить прошивку-мигалку (демо)</string>
     <string name="btn_write_secboot">Записать/восстановить загрузчик (secboot)</string>
     <string name="secboot_erase_warning">При прошивке приложений (.img) отключайте «Стереть флеш перед прошивкой»: полное стирание удаляет записанный загрузчик SDK.</string>
+    <string name="btn_wireless">Беспроводная связь</string>
+    <string name="wireless_note">Прошивка и отладка по Wi-Fi и Bluetooth — в разработке; первичное программирование выполняется по USB.</string>
 
     <!-- Монитор -->
     <string name="monitor_hint">Отправить в порт</string>
