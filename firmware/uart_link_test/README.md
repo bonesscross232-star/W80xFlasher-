@@ -47,3 +47,14 @@ CRC is zero.
 This is the board-side protocol implementation only. Android parser, service,
 screen-off operation, TXT reports, bidirectional payload testing, and W806
 support are separate milestones and are not claimed as implemented.
+
+## Build and flashing
+
+The `Build Firmware` GitHub Actions workflow builds this project automatically
+for the `feature/uart-link-stress-test` branch using target `w801s` (the W801
+board profile). The resulting artifact is named
+`uart_link_test-W801-<run number>` and contains the generated `.fls` plus
+build metadata. Do not use the older `read_flash_test` image for this test.
+
+This image is not yet hardware-validated. First test only on a W801 board at
+115200 baud; do not start a Flash read/erase/write operation during the test.
