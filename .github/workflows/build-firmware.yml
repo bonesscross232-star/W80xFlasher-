@@ -151,6 +151,23 @@ jobs:
           cp "$PROJECT_PATH/build/bootloader/bootloader.img" "$DIST_PATH/bootloader-Secboot-Va.2.img" 2>/dev/null || true
           cp "$PROJECT_PATH/build/partition_table/partition_table.img" "$DIST_PATH/partition-table-$BOARD.img" 2>/dev/null || true
 
+          # Keep the unstripped ELF for addr2line crash-PC decoding.
+          # The UART test firmware's panic output references ./build/uart_link_test.elf.
+          if [ "$PROJECT" = "uart_link_test" ]; then
+            ELF_FILE="$PROJECT_PATH/build/${PROJECT}.elf"
+            if [ ! -s "$ELF_FILE" ]; then
+              echo "Не найден ELF-файл для диагностики: $ELF_FILE"
+              find "$PROJECT_PATH/build" -maxdepth 3 -type f \( -name '*.elf' -o -name '*.map' \) -print
+              exit 1
+            fi
+            cp "$ELF_FILE" "$DIST_PATH/$PROJECT-$BOARD.elf"
+
+            # Linker map is useful when resolving addresses and inspecting memory layout.
+            while IFS= read -r -d '' MAP_FILE; do
+              cp "$MAP_FILE" "$DIST_PATH/"
+            done < <(find "$PROJECT_PATH/build" -type f -name '*.map' -print0)
+          fi
+
           SIZE="$(stat -c '%s' "$DIST_PATH/$PROJECT-$BOARD.fls")"
           SHA256="$(sha256sum "$DIST_PATH/$PROJECT-$BOARD.fls" | awk '{print $1}')"
           cat > "$DIST_PATH/build-info.txt" <<EOF
