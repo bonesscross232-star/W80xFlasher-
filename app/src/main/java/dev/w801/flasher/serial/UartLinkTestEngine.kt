@@ -26,6 +26,8 @@ class UartLinkTestEngine(context: Context) {
         val phase: String,
         val elapsedMs: Long,
         val bytesReceived: Long,
+        val payloadBytesReceived: Long,
+        val payloadBytesPerSecond: Long,
         val validFrames: Long,
         val crcErrors: Long,
         val missingFrames: Long,
@@ -41,6 +43,8 @@ class UartLinkTestEngine(context: Context) {
         val testId: Long,
         val durationMs: Long,
         val bytesReceived: Long,
+        val payloadBytesReceived: Long,
+        val payloadBytesPerSecond: Long,
         val validFrames: Long,
         val crcErrors: Long,
         val missingFrames: Long,
@@ -86,6 +90,8 @@ class UartLinkTestEngine(context: Context) {
         var canceled = false
         var message = "Тест не завершён"
         var bytesReceived = 0L
+        var payloadBytesReceived = 0L
+        var firstDataAtMs = 0L
         var validFrames = 0L
         var missing = 0L
         var duplicates = 0L
@@ -102,6 +108,7 @@ class UartLinkTestEngine(context: Context) {
                 listener?.onProgress(
                     Progress(
                         phase, System.currentTimeMillis() - began, bytesReceived,
+                        payloadBytesReceived, payloadRate(firstDataAtMs, payloadBytesReceived),
                         validFrames, parser.badHeaders + parser.badPayloads,
                         missing, duplicates, lastSequence, text
                     )
@@ -160,6 +167,8 @@ class UartLinkTestEngine(context: Context) {
                             retries++
                             log("NAK seq=${frame.sequence}; patternOk=$patternOk; len=${frame.payload.size}")
                         } else {
+                            if (firstDataAtMs == 0L) firstDataAtMs = System.currentTimeMillis()
+                            payloadBytesReceived += frame.payload.size
                             if (isDuplicate) {
                                 duplicates++
                             } else {
@@ -224,11 +233,13 @@ class UartLinkTestEngine(context: Context) {
             manager.releaseOperation(OPERATION)
             val elapsed = System.currentTimeMillis() - began
             val crcErrors = parser.badHeaders + parser.badPayloads
-            log("SUMMARY success=$success canceled=$canceled elapsed_ms=$elapsed bytes=$bytesReceived frames=$validFrames crc_errors=$crcErrors missing=$missing duplicates=$duplicates retries=$retries last_seq=$lastSequence")
+            val payloadBytesPerSecond = payloadRate(firstDataAtMs, payloadBytesReceived)
+            log("SUMMARY success=$success canceled=$canceled elapsed_ms=$elapsed rx_bytes=$bytesReceived payload_bytes=$payloadBytesReceived payload_Bps=$payloadBytesPerSecond frames=$validFrames crc_errors=$crcErrors missing=$missing duplicates=$duplicates retries=$retries last_seq=$lastSequence")
             boardCounters?.let { log("BOARD counters: $it") }
             if (!success && resultSeen && boardCounters == null) log("RESULT counter payload invalid (expected 36 bytes)")
             val result = Result(
-                success, canceled, message, testId, elapsed, bytesReceived, validFrames,
+                success, canceled, message, testId, elapsed, bytesReceived,
+                payloadBytesReceived, payloadBytesPerSecond, validFrames,
                 crcErrors, missing, duplicates, retries, boardCounters, events.toString()
             )
             progress(if (success) "DONE" else if (canceled) "CANCELED" else "FAILED", message)
@@ -283,6 +294,12 @@ class UartLinkTestEngine(context: Context) {
         onBytes(chunk.size.toLong())
         frames.addAll(parsed)
         return if (frames.isEmpty()) null else frames.removeFirst()
+    }
+
+    private fun payloadRate(firstDataAtMs: Long, payloadBytes: Long): Long {
+        if (firstDataAtMs <= 0L || payloadBytes <= 0L) return 0L
+        val elapsedMs = (System.currentTimeMillis() - firstDataAtMs).coerceAtLeast(1L)
+        return payloadBytes * 1000L / elapsedMs
     }
 
     companion object {
