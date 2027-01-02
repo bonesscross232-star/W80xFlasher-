@@ -97,13 +97,15 @@ class UartLinkTestEngine(context: Context) {
             if (events.length < MAX_REPORT_CHARS) events.append(line).append('\n')
         }
         fun progress(phase: String, text: String) {
-            listener?.onProgress(
-                Progress(
-                    phase, System.currentTimeMillis() - began, bytesReceived,
-                    validFrames, parser.badHeaders + parser.badPayloads,
-                    missing, duplicates, lastSequence, text
+            try {
+                listener?.onProgress(
+                    Progress(
+                        phase, System.currentTimeMillis() - began, bytesReceived,
+                        validFrames, parser.badHeaders + parser.badPayloads,
+                        missing, duplicates, lastSequence, text
+                    )
                 )
-            )
+            } catch (_: Exception) {}
         }
 
         try {
@@ -200,6 +202,8 @@ class UartLinkTestEngine(context: Context) {
                 boardCounters.ackedFrames == validFrames && boardCounters.generatedFrames == boardCounters.ackedFrames) {
                 success = true
                 message = "Тестовый обмен завершён; счётчики Android и платы совпали"
+            } else if (resultSeen) {
+                throw IOException("RESULT получен, но счётчики Android и платы не совпали: Android=$validFrames, board=$boardCounters")
             } else {
                 throw IOException("Не получен итоговый RESULT платы до тайм-аута")
             }
@@ -224,7 +228,7 @@ class UartLinkTestEngine(context: Context) {
                 crcErrors, missing, duplicates, retries, boardCounters, events.toString()
             )
             progress(if (success) "DONE" else if (canceled) "CANCELED" else "FAILED", message)
-            listener?.onFinished(result)
+            try { listener?.onFinished(result) } catch (_: Exception) {}
             worker = null
         }
     }
