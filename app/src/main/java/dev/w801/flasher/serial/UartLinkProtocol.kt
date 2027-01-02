@@ -49,6 +49,8 @@ object UartLinkProtocol {
             private set
         var discardedBytes: Long = 0
             private set
+        var lastErrorDescription: String? = null
+            private set
 
         @Synchronized
         fun feed(bytes: ByteArray): List<Frame> {
@@ -80,9 +82,11 @@ object UartLinkProtocol {
                 val sequence = u32(data, 12)
                 val length = u16(data, 16)
                 val expectedHeaderCrc = u16(data, 18)
+                val actualHeaderCrc = crc16(data, 0, 18)
                 if (version != VERSION || type == null || flags != 0 ||
-                    length > MAX_PAYLOAD || crc16(data, 0, 18) != expectedHeaderCrc) {
+                    length > MAX_PAYLOAD || actualHeaderCrc != expectedHeaderCrc) {
                     badHeaders++
+                    lastErrorDescription = "HEADER_CRC_OR_FIELDS version=$version type_id=${u8(data, 5)} flags=$flags test_id=0x${testId.toString(16)} sequence=$sequence length=$length expected_header_crc=0x${expectedHeaderCrc.toString(16)} actual_header_crc=0x${actualHeaderCrc.toString(16)}"
                     replace(data.copyOfRange(1, data.size))
                     discardedBytes++
                     continue
@@ -94,6 +98,7 @@ object UartLinkProtocol {
                 val actualPayloadCrc = if (payload.isEmpty()) 0L else crc32(payload)
                 if (expectedPayloadCrc != actualPayloadCrc) {
                     badPayloads++
+                    lastErrorDescription = "PAYLOAD_CRC type=${type} test_id=0x${testId.toString(16)} sequence=$sequence length=$length expected_payload_crc=0x${expectedPayloadCrc.toString(16)} actual_payload_crc=0x${actualPayloadCrc.toString(16)}"
                     replace(data.copyOfRange(total, data.size))
                     discardedBytes += total
                     continue
@@ -110,6 +115,7 @@ object UartLinkProtocol {
             badHeaders = 0
             badPayloads = 0
             discardedBytes = 0
+            lastErrorDescription = null
         }
 
         private fun replace(data: ByteArray) {
