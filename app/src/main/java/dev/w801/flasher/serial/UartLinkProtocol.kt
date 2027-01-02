@@ -51,9 +51,12 @@ object UartLinkProtocol {
             private set
         var lastErrorDescription: String? = null
             private set
+        var firstFeedErrorDescription: String? = null
+            private set
 
         @Synchronized
         fun feed(bytes: ByteArray): List<Frame> {
+            firstFeedErrorDescription = null
             if (bytes.isNotEmpty()) pending.write(bytes)
             val out = ArrayList<Frame>()
             while (true) {
@@ -87,6 +90,7 @@ object UartLinkProtocol {
                     length > MAX_PAYLOAD || actualHeaderCrc != expectedHeaderCrc) {
                     badHeaders++
                     lastErrorDescription = "HEADER_CRC_OR_FIELDS version=$version type_id=${u8(data, 5)} flags=$flags test_id=0x${testId.toString(16)} sequence=$sequence length=$length expected_header_crc=0x${expectedHeaderCrc.toString(16)} actual_header_crc=0x${actualHeaderCrc.toString(16)}"
+                    if (firstFeedErrorDescription == null) firstFeedErrorDescription = lastErrorDescription
                     replace(data.copyOfRange(1, data.size))
                     discardedBytes++
                     continue
@@ -99,6 +103,7 @@ object UartLinkProtocol {
                 if (expectedPayloadCrc != actualPayloadCrc) {
                     badPayloads++
                     lastErrorDescription = "PAYLOAD_CRC type=${type} test_id=0x${testId.toString(16)} sequence=$sequence length=$length expected_payload_crc=0x${expectedPayloadCrc.toString(16)} actual_payload_crc=0x${actualPayloadCrc.toString(16)}"
+                    if (firstFeedErrorDescription == null) firstFeedErrorDescription = lastErrorDescription
                     replace(data.copyOfRange(total, data.size))
                     discardedBytes += total
                     continue
@@ -116,6 +121,7 @@ object UartLinkProtocol {
             badPayloads = 0
             discardedBytes = 0
             lastErrorDescription = null
+            firstFeedErrorDescription = null
         }
 
         private fun replace(data: ByteArray) {
