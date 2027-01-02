@@ -459,14 +459,14 @@ class MainActivity : AppCompatActivity() {
             buildString {
                 append(stateLabel)
                 if (phase.isNotBlank()) append(" · ").append(phase)
-                append("\\nВремя: ").append(elapsed / 1000).append(" с")
+                append("\nВремя: ").append(elapsed / 1000).append(" с")
                 append(" · RX: ").append(rxBytes).append(" Б")
                 append(" · Данные: ").append(payloadBytes).append(" Б")
-                append("\\nКадры: ").append(frames)
+                append("\nКадры: ").append(frames)
                 append(" · CRC: ").append(crcErrors)
                 append(" · Потери: ").append(missing)
                 append(" · Дубли: ").append(duplicates)
-                if (message.isNotBlank()) append("\\n").append(message)
+                if (message.isNotBlank()) append("\n").append(message)
             }
         }
         card.textUartTestStatus.text = details
