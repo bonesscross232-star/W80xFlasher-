@@ -116,6 +116,30 @@ class PortReader(
         }
     }
 
+    /** Read one available chunk; the returned array is owned by the caller. */
+    fun readChunk(timeoutMs: Int): ByteArray? {
+        if (threaded) {
+            var chunk = current
+            if (chunk == null || currentPos >= chunk.size) {
+                chunk = try {
+                    chunks.poll(timeoutMs.toLong(), TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    null
+                } ?: return null
+                current = chunk
+                currentPos = 0
+            }
+            val result = chunk.copyOfRange(currentPos, chunk.size)
+            current = null
+            currentPos = 0
+            return result
+        }
+        pos = 0
+        len = port.read(buf, timeoutMs)
+        if (len <= 0) return null
+        return buf.copyOf(len).also { pos = 0; len = 0 }
+    }
     override fun readByte(timeoutMs: Int): Int {
         if (threaded) {
             var chunk = current

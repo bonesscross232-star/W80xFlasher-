@@ -151,9 +151,8 @@ class UartLinkTestEngine(context: Context) {
                     UartLinkProtocol.Type.DATA -> {
                         val expected = UartLinkProtocol.expectedPattern(testId, frame.sequence, frame.payload.size)
                         val patternOk = frame.payload.contentEquals(expected)
-                        val isNext = frame.sequence == lastSequence + 1L
-                        val isDuplicate = lastSequence > 0L && frame.sequence == lastSequence
-                        if (!patternOk || frame.payload.size != 16 || (!isNext && !isDuplicate)) {
+                        val isDuplicate = lastSequence > 0L && frame.sequence <= lastSequence
+                        if (!patternOk || frame.payload.size != 16) {
                             serial.write(UartLinkProtocol.encode(UartLinkProtocol.Frame(
                                 UartLinkProtocol.Type.NAK, 0, testId, frame.sequence,
                                 UartLinkProtocol.sequencePayload(frame.sequence)
@@ -164,6 +163,11 @@ class UartLinkTestEngine(context: Context) {
                             if (isDuplicate) {
                                 duplicates++
                             } else {
+                                if (frame.sequence > lastSequence + 1L) {
+                                    val gap = frame.sequence - lastSequence - 1L
+                                    missing += gap
+                                    log("SEQUENCE_GAP expected=${lastSequence + 1L} received=${frame.sequence} missing=$gap")
+                                }
                                 lastSequence = frame.sequence
                                 validFrames++
                             }
@@ -273,10 +277,10 @@ class UartLinkTestEngine(context: Context) {
         onBytes: (Long) -> Unit
     ): UartLinkProtocol.Frame? {
         if (frames.isNotEmpty()) return frames.removeFirst()
-        val first = reader.readByte(timeoutMs)
-        if (first < 0) return null
-        val parsed = parser.feed(byteArrayOf(first.toByte()))
-        onBytes(1)
+        val chunk = reader.readChunk(timeoutMs) ?: return null
+        if (chunk.isEmpty()) return null
+        val parsed = parser.feed(chunk)
+        onBytes(chunk.size.toLong())
         frames.addAll(parsed)
         return if (frames.isEmpty()) null else frames.removeFirst()
     }
