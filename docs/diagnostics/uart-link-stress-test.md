@@ -1,6 +1,6 @@
 # CH34x UART Link Stress Test — protocol v0.1
 
-Status: Android LNK1 codec/parser and a UI-independent conservative test engine are implemented on `feature/uart-link-stress-test`; the Release APK and W801/W806 firmware build in CI. The engine now records detailed parser CRC diagnostics, preserves the first parser error observed in each USB read, and reserves report space for the final summary and bounded RAW HEX capture. It is not yet wired to a Foreground Service or UI, so screen-off/background operation is NOT implemented or accepted. Hardware protocol validation is still pending.
+Status: Android LNK1 codec/parser and a UI-independent conservative test engine are implemented on `feature/uart-link-stress-test`; the Release APK and W801/W806 firmware build in CI. The engine now records detailed parser CRC diagnostics, preserves the first parser error observed in each USB read, and reserves report space for the final summary and bounded RAW HEX capture. A first `UartLinkTestService` implementation is now present: it declares the Android 14 `connectedDevice` foreground-service type, owns a `PARTIAL_WAKE_LOCK`, holds a client reference to the shared USB connection manager, exposes a notification Stop action, and persists progress/final report in private preferences. It is not yet wired to a user-facing UI start/restore flow, and has not been tested on hardware; therefore screen-off/background operation is NOT yet accepted. Hardware protocol validation is still pending.
 
 ## Goal
 
