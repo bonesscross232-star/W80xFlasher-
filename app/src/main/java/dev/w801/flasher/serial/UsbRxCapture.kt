@@ -40,19 +40,10 @@ class UsbRxCapture(
     class CaptureException(message: String) : Exception(message)
 
     companion object {
-        /** Сколько ждать первого байта после старта (мс). */
         private const val FIRST_BYTE_TIMEOUT_MS = 15_000
-
-        /** Тишина после последнего чанка, после которой захват завершается. */
         private const val IDLE_STOP_MS = 3_000
-
-        /** Период обновления прогресса в UI. */
         private const val PROGRESS_INTERVAL_MS = 250L
-
-        /** Сколько первых байт чанка показывать в HEX-логе. */
         private const val HEX_PREVIEW = 32
-
-        /** Максимум строк HEX в лог (чтобы не забить буфер при длинном потоке). */
         private const val MAX_HEX_LOG_LINES = 80
     }
 
@@ -69,7 +60,6 @@ class UsbRxCapture(
     private var hexLinesLogged = 0
     private var readerLabel = "unknown"
 
-    /** OutputStream, доступный callback'у onChunk (один захват — один поток записи). */
     @Volatile
     private var outputHolder: OutputStream? = null
 
@@ -89,9 +79,9 @@ class UsbRxCapture(
         deleteOutput: () -> Unit,
         sendDumpTrigger: Boolean = true
     ): Long {
-        begin()
         var output: OutputStream? = null
         try {
+            begin()
             output = openOutput()
             outputHolder = output
 
@@ -115,8 +105,6 @@ class UsbRxCapture(
             var gotAny = false
             val rd = reader!!
 
-            // readByte() только «съедает» очередь, чтобы она не росла;
-            // запись в файл и статистика — в onChunk.
             while (true) {
                 currentCoroutineContext().ensureActive()
                 val b = rd.readByte(200)
@@ -198,7 +186,7 @@ class UsbRxCapture(
         val p = conn.port ?: throw CaptureException("Порт не подключён")
         conn.pauseReader()
 
-        val onChunk: (ByteArray, Int) -> Unit = { bytes, count ->
+        val onChunk: (ByteArray, Int) -> Unit = onChunk@{ bytes, count ->
             if (count <= 0) return@onChunk
             val now = SystemClock.elapsedRealtime()
             val n = usbChunks.incrementAndGet()
@@ -229,7 +217,6 @@ class UsbRxCapture(
             try {
                 outputHolder?.write(bytes, 0, count)
             } catch (_: Exception) {
-                // ошибка записи проявится при flush/close
             }
         }
 
