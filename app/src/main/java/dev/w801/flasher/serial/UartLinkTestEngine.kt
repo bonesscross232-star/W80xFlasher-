@@ -309,7 +309,10 @@ class UartLinkTestEngine(context: Context) {
         val parsed = parser.feed(chunk)
         val badAfter = parser.badHeaders + parser.badPayloads
         if (badAfter > badBefore) {
-            rawCapture.markFailure("LNK1 parser rejected input: badHeaders=${parser.badHeaders} badPayloads=${parser.badPayloads}")
+            val detail = parser.lastErrorDescription
+                ?: "LNK1 parser rejected input without detail"
+            rawCapture.markFailure(detail)
+            log("PARSER_ERROR $detail bad_headers=${parser.badHeaders} bad_payloads=${parser.badPayloads}")
         }
         onBytes(chunk.size.toLong())
         frames.addAll(parsed)
