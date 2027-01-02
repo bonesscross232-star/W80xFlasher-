@@ -55,7 +55,7 @@ class UartLinkTestService : Service(), UartLinkTestEngine.Listener {
         if (started) return
         started = true
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-            .remove("report")
+            .clear()
             .putString("state", "STARTING")
             .putString("phase", "PREPARING")
             .putString("message", "Подготовка UART-теста")
@@ -124,14 +124,16 @@ class UartLinkTestService : Service(), UartLinkTestEngine.Listener {
 
     private fun saveState(state: String, message: String) {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-            .putString("state", state)
+             .putString("state", state)
+            .putString("phase", state)
             .putString("message", message)
             .apply()
     }
 
     private fun saveResult(state: String, result: UartLinkTestEngine.Result) {
         getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-            .putString("state", state)
+             .putString("state", state)
+            .putString("phase", state)
             .putString("message", result.message)
             .putLong("elapsed_ms", result.durationMs)
             .putLong("rx_bytes", result.bytesReceived)
