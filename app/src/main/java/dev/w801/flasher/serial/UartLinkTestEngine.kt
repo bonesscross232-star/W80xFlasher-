@@ -78,6 +78,7 @@ class UartLinkTestEngine(context: Context) {
     private fun execute() {
         val began = System.currentTimeMillis()
         val testId = (System.nanoTime() and 0xFFFFFFFFL).let { if (it == 0L) 1L else it }
+        val originalBaud = serial.currentBaud
         val parser = UartLinkProtocol.Parser()
         val frames = ArrayDeque<UartLinkProtocol.Frame>()
         var reader: PortReader? = null
@@ -107,6 +108,7 @@ class UartLinkTestEngine(context: Context) {
 
         try {
             serial.pauseReader()
+            serial.setBaud(115200)
             val port = serial.port ?: throw IOException("USB-UART порт закрыт")
             reader = PortReader(port, threaded = true)
 
@@ -148,8 +150,8 @@ class UartLinkTestEngine(context: Context) {
                         val expected = UartLinkProtocol.expectedPattern(testId, frame.sequence, frame.payload.size)
                         val patternOk = frame.payload.contentEquals(expected)
                         val isNext = frame.sequence == lastSequence + 1L
-                        val isDuplicate = frame.sequence in 1L..lastSequence
-                        if (!patternOk || frame.payload.size != 16 || (!isNext && !isDuplicate && frame.sequence <= lastSequence)) {
+                        val isDuplicate = lastSequence > 0L && frame.sequence == lastSequence
+                        if (!patternOk || frame.payload.size != 16 || (!isNext && !isDuplicate)) {
                             serial.write(UartLinkProtocol.encode(UartLinkProtocol.Frame(
                                 UartLinkProtocol.Type.NAK, 0, testId, frame.sequence,
                                 UartLinkProtocol.sequencePayload(frame.sequence)
@@ -157,10 +159,6 @@ class UartLinkTestEngine(context: Context) {
                             retries++
                             log("NAK seq=${frame.sequence}; patternOk=$patternOk; len=${frame.payload.size}")
                         } else {
-                            if (frame.sequence > lastSequence + 1L) {
-                                missing += frame.sequence - lastSequence - 1L
-                                log("SEQUENCE GAP: expected=${lastSequence + 1L}, received=${frame.sequence}")
-                            }
                             if (isDuplicate) {
                                 duplicates++
                             } else {
@@ -198,9 +196,10 @@ class UartLinkTestEngine(context: Context) {
                     )))
                 } catch (_: Exception) {}
                 message = "Тест остановлен пользователем"
-            } else if (resultSeen && validFrames > 0) {
+            } else if (resultSeen && validFrames > 0 && boardCounters != null &&
+                boardCounters.ackedFrames == validFrames && boardCounters.generatedFrames == boardCounters.ackedFrames) {
                 success = true
-                message = "Тестовый обмен завершён; получен RESULT платы"
+                message = "Тестовый обмен завершён; счётчики Android и платы совпали"
             } else {
                 throw IOException("Не получен итоговый RESULT платы до тайм-аута")
             }
@@ -210,12 +209,16 @@ class UartLinkTestEngine(context: Context) {
             log("ERROR: $message")
         } finally {
             try { reader?.close() } catch (_: Exception) {}
+            try {
+                if (serial.port != null && serial.currentBaud != originalBaud) serial.setBaud(originalBaud)
+            } catch (_: Exception) {}
             try { serial.resumeReader() } catch (_: Exception) {}
             manager.releaseOperation(OPERATION)
             val elapsed = System.currentTimeMillis() - began
             val crcErrors = parser.badHeaders + parser.badPayloads
             log("SUMMARY success=$success canceled=$canceled elapsed_ms=$elapsed bytes=$bytesReceived frames=$validFrames crc_errors=$crcErrors missing=$missing duplicates=$duplicates retries=$retries last_seq=$lastSequence")
             boardCounters?.let { log("BOARD counters: $it") }
+            if (!success && resultSeen && boardCounters == null) log("RESULT counter payload invalid (expected 36 bytes)")
             val result = Result(
                 success, canceled, message, testId, elapsed, bytesReceived, validFrames,
                 crcErrors, missing, duplicates, retries, boardCounters, events.toString()
