@@ -81,7 +81,7 @@ object UartLinkProtocol {
                 val length = u16(data, 16)
                 val expectedHeaderCrc = u16(data, 18)
                 if (version != VERSION || type == null || flags != 0 ||
-                    length > MAX_PAYLOAD || crc16(data, 0, 18) != expectedHeaderCrc) {
+                    length > MAX_PAYLOAD.toLong() || crc16(data, 0, 18) != expectedHeaderCrc) {
                     badHeaders++
                     replace(data.copyOfRange(1, data.size))
                     discardedBytes++
