@@ -447,7 +447,7 @@ class MainActivity : AppCompatActivity() {
         val report = uartTestPrefs.getString("report", "") ?: ""
 
         val stateLabel = when (state) {
-            "RUNNING" -> "Выполняется"
+            "RUNNING", "STARTING" -> "Выполняется"
             "DONE" -> "Завершён успешно"
             "FAILED" -> "Ошибка"
             "CANCELED" -> "Остановлен"
@@ -470,7 +470,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         card.textUartTestStatus.text = details
-        val running = state == "RUNNING"
+        val running = state == "RUNNING" || state == "STARTING"
         card.btnUartTestStart.isVisible = !running
         card.btnUartTestStop.isVisible = running
         card.btnUartTestReport.isEnabled = report.isNotBlank()
