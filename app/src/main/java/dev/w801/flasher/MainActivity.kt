@@ -1,11 +1,6 @@
 package dev.w801.flasher
 
-import android.content.BroadcastReceiver
-import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
-import android.hardware.usb.UsbDevice
-import android.hardware.usb.UsbManager
+import android.content.SharedPreferences
 import android.os.Bundle
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -18,13 +13,13 @@ import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.ContextCompat
 import androidx.core.view.isVisible
 import dev.w801.flasher.databinding.ActivityMainBinding
 import dev.w801.flasher.serial.DumpEngine
 import dev.w801.flasher.serial.FlashEngine
 import dev.w801.flasher.serial.SerialConnection
 import dev.w801.flasher.serial.W80xProtocol
+import dev.w801.flasher.serial.UartLinkTestService
 
 class MainActivity : AppCompatActivity() {
 
@@ -37,20 +32,21 @@ class MainActivity : AppCompatActivity() {
 
     private var selectedDeviceId: Int = -1
 
+    private val uartTestPrefs by lazy {
+        getSharedPreferences("uart_link_test", MODE_PRIVATE)
+    }
+    private val uartTestPrefsListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            if (::binding.isInitialized) renderUartTestState()
+        }
+
     private val filePicker = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri -> uri?.let { model.pickFile(it) } }
 
-    private val detachReceiver = object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-            if (UsbManager.ACTION_USB_DEVICE_DETACHED == intent.action) {
-                @Suppress("DEPRECATION")
-                val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
-                device?.let { model.serial.handleDetached(it) }
-                model.refreshDevices()
-            }
-        }
-    }
+    private val dumpFilePicker = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri -> uri?.let { model.startDump(it) } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,20 +64,35 @@ class MainActivity : AppCompatActivity() {
         setupFlashCard()
         setupMonitorCard()
         observeModel()
+        updateButtons()
 
-        ContextCompat.registerReceiver(
-            this, detachReceiver,
-            IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED),
-            ContextCompat.RECEIVER_EXPORTED
-        )
-
-        // если приложение открылось подключением платы (USB_DEVICE_ATTACHED)
-        model.refreshDevices()
+        // Android may launch this Activity from USB_DEVICE_ATTACHED.
+        if (intent?.action == "android.hardware.usb.action.USB_DEVICE_ATTACHED") {
+            model.handleUsbDeviceAttached()
+        } else {
+            model.refreshDevices()
+        }
     }
 
     override fun onResume() {
         super.onResume()
-        model.refreshDevices()
+        uartTestPrefs.registerOnSharedPreferenceChangeListener(uartTestPrefsListener)
+        renderUartTestState()
+        // Also retry after returning from Android's USB mode/permission UI.
+        model.refreshDevices(autoReconnect = true)
+    }
+
+    override fun onPause() {
+        uartTestPrefs.unregisterOnSharedPreferenceChangeListener(uartTestPrefsListener)
+        super.onPause()
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == "android.hardware.usb.action.USB_DEVICE_ATTACHED") {
+            model.handleUsbDeviceAttached()
+        }
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -93,14 +104,6 @@ class MainActivity : AppCompatActivity() {
         super.onRestoreInstanceState(savedInstanceState)
         // Restore the screen after Android restores the view hierarchy.
         showScreen(binding.bottomNav.selectedItemId)
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        try {
-            unregisterReceiver(detachReceiver)
-        } catch (_: Exception) {
-        }
     }
 
     // ------------------------------------------------------------------ навигация
@@ -394,14 +397,108 @@ class MainActivity : AppCompatActivity() {
         card.btnRtsReset.setOnClickListener { model.pulseReset() }
         card.switchRts.setOnCheckedChangeListener { _, checked -> model.setRtsHold(checked) }
 
-        // Кнопка дампа оставлена в интерфейсе, но отключена до завершения
-        // аппаратной проверки WDMP и включения функции в следующем релизе.
-        // во время приёма — отменить (CAN + удаление частичного файла),
+        card.btnUartTestStart.setOnClickListener {
+            if (model.serial.port == null) {
+                model.userMessage.value = "Сначала подключитесь к плате"
+                return@setOnClickListener
+            }
+            try {
+                UartLinkTestService.start(this)
+                renderUartTestState()
+            } catch (e: Exception) {
+                model.userMessage.value = "Не удалось запустить UART-тест: ${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+        card.btnUartTestStop.setOnClickListener {
+            UartLinkTestService.stop(this)
+        }
+        card.btnUartTestReport.setOnClickListener { showUartTestReport() }
+
+        card.btnDump.setOnClickListener {
+            if (model.serial.port == null) {
+                model.userMessage.value = "Сначала подключитесь к плате"
+                return@setOnClickListener
+            }
+            val board = model.board.value ?: Boards.W801
+            dumpFilePicker.launch(board.id.uppercase() + "-flash-dump.bin")
+        }
+
+        // Во время приёма — отменить (CAN + удаление частичного файла),
         // после терминальной фазы — скрыть строку результата
         card.btnDumpCancel.setOnClickListener {
             if (model.dumpRunning.value == true) model.cancelDump()
             else model.dismissDumpResult()
         }
+    }
+
+    private fun renderUartTestState() {
+        if (!::binding.isInitialized) return
+        val card = binding.screenMonitor
+        val state = uartTestPrefs.getString("state", "IDLE") ?: "IDLE"
+        val phase = uartTestPrefs.getString("phase", "") ?: ""
+        val message = uartTestPrefs.getString("message", "") ?: ""
+        val elapsed = uartTestPrefs.getLong("elapsed_ms", 0L)
+        val rxBytes = uartTestPrefs.getLong("rx_bytes", 0L)
+        val payloadBytes = uartTestPrefs.getLong("payload_bytes", 0L)
+        val frames = uartTestPrefs.getLong("frames", 0L)
+        val crcErrors = uartTestPrefs.getLong("crc_errors", 0L)
+        val missing = uartTestPrefs.getLong("missing", 0L)
+        val duplicates = uartTestPrefs.getLong("duplicates", 0L)
+        val report = uartTestPrefs.getString("report", "") ?: ""
+
+        val stateLabel = when (state) {
+            "RUNNING", "STARTING" -> "Выполняется"
+            "DONE" -> "Завершён успешно"
+            "FAILED" -> "Ошибка"
+            "CANCELED" -> "Остановлен"
+            else -> "Не запускался"
+        }
+        val details = if (state == "IDLE") {
+            stateLabel
+        } else {
+            buildString {
+                append(stateLabel)
+                if (phase.isNotBlank()) append(" · ").append(phase)
+                append("\nВремя: ").append(elapsed / 1000).append(" с")
+                append(" · RX: ").append(rxBytes).append(" Б")
+                append(" · Данные: ").append(payloadBytes).append(" Б")
+                append("\nКадры: ").append(frames)
+                append(" · CRC: ").append(crcErrors)
+                append(" · Потери: ").append(missing)
+                append(" · Дубли: ").append(duplicates)
+                if (message.isNotBlank()) append("\n").append(message)
+            }
+        }
+        card.textUartTestStatus.text = details
+        val running = state == "RUNNING" || state == "STARTING"
+        card.btnUartTestStart.isVisible = !running
+        card.btnUartTestStop.isVisible = running
+        card.btnUartTestReport.isEnabled = report.isNotBlank()
+        val operationBusy = model.activeOperation.value != null
+        card.btnUartTestStart.isEnabled = model.serial.port != null && !operationBusy
+    }
+
+    private fun showUartTestReport() {
+        val report = uartTestPrefs.getString("report", "").orEmpty()
+        if (report.isBlank()) {
+            model.userMessage.value = "Отчёт UART-теста пока отсутствует"
+            return
+        }
+        val reportView = TextView(this).apply {
+            text = report
+            textSize = 12f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(24, 8, 24, 8)
+        }
+        val scroll = android.widget.ScrollView(this).apply {
+            addView(reportView)
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Отчёт UART-теста")
+            .setView(scroll)
+            .setPositiveButton("Закрыть", null)
+            .show()
     }
 
     private fun sendFromEditor() {
@@ -494,6 +591,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         model.dumpRunning.observe(this) { _ -> updateButtons() }
+
+        model.activeOperation.observe(this) { updateButtons() }
 
         model.dumpProgress.observe(this) { p -> renderDumpProgress(p) }
 
@@ -659,23 +758,30 @@ class MainActivity : AppCompatActivity() {
         val connected = model.serial.port != null
         val running = model.flashRunning.value == true
         val dumping = model.dumpRunning.value == true
+        val operationBusy = model.activeOperation.value != null
+        val busy = running || dumping || operationBusy
         val flash = binding.screenFlash
         val mon = binding.screenMonitor
 
-        // во время прошивания или приёма дампа операции исключают друг друга
-        flash.btnFlash.isEnabled = connected && !running && !dumping && model.selectedFile.value != null
-        flash.btnTest.isEnabled = connected && !running && !dumping
-        flash.btnFullErase.isEnabled = connected && !running && !dumping
-        flash.btnConnect.isEnabled = !running && !dumping
-        flash.btnPickFile.isEnabled = !running && !dumping
-        flash.btnLoadDemoFirmware.isEnabled = !running && !dumping
-        flash.btnWriteSecboot.isEnabled = connected && !running && !dumping
+        // Все операции с портом взаимоисключающие, включая будущий фоновый тест.
+        flash.btnFlash.isEnabled = connected && !busy && model.selectedFile.value != null
+        flash.btnTest.isEnabled = connected && !busy
+        flash.btnFullErase.isEnabled = connected && !busy
+        flash.btnConnect.isEnabled = !busy
+        flash.btnPickFile.isEnabled = !busy
+        flash.btnLoadDemoFirmware.isEnabled = !busy
+        flash.btnWriteSecboot.isEnabled = connected && !busy
         flash.btnReadFlash.isEnabled = false
-        flash.spinnerBoard.isEnabled = !running && !dumping
-        mon.btnSend.isEnabled = connected && !running && !dumping
-        mon.btnRtsReset.isEnabled = connected && !running && !dumping
-        mon.switchRts.isEnabled = connected && !running && !dumping
-        mon.btnDump.isEnabled = false
+        flash.spinnerBoard.isEnabled = !busy
+        mon.btnSend.isEnabled = connected && !busy
+        mon.btnRtsReset.isEnabled = connected && !busy
+        mon.switchRts.isEnabled = connected && !busy
+        mon.btnDump.isEnabled = connected && !busy
+
+        // Clearing the terminal during a port-owning operation can erase
+        // useful diagnostics. Keep Dump Cancel enabled so the user can stop it.
+        mon.btnClear.isEnabled = !busy
+        renderUartTestState()
     }
 
     // ------------------------------------------------------------------ вспомогательное

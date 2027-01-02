@@ -23,7 +23,7 @@ name: Build APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, feature/uart-link-stress-test ]
   pull_request:
   workflow_dispatch:
 

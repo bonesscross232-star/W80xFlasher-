@@ -14,6 +14,7 @@ import com.hoho.android.usbserial.driver.UsbSerialDriver
 import dev.w801.flasher.serial.DumpEngine
 import dev.w801.flasher.serial.FlashEngine
 import dev.w801.flasher.serial.SerialConnection
+import dev.w801.flasher.serial.SerialConnectionManager
 import dev.w801.flasher.serial.W80xProtocol
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +26,7 @@ import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Действие второго блока вкладки «Прошивка»: заголовок блока интерактивный,
@@ -34,8 +36,8 @@ import java.util.Locale
 enum class FirmwareMode { FLASH, ERASE, READ }
 
 /**
- * Общая ViewModel: владеет USB-соединением, логом монитора, настройками и
- * задачами прошивки и приёма дампа (переживает поворот экрана).
+ * Общая ViewModel: использует процессный USB-менеджер, хранит UI-состояние,
+ * настройки и задачи прошивки/дампа (переживает поворот экрана).
  */
 class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.Listener {
 
@@ -83,7 +85,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             FirmwareMode.values().firstOrNull { it.name == s } ?: FirmwareMode.FLASH
     }
 
-    val serial = SerialConnection(app)
+    private val connectionManager = SerialConnectionManager.get(app)
+    val serial: SerialConnection = connectionManager.serial
+    val activeOperation: LiveData<String?> = connectionManager.operationState
     private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     /** Выбранная плата (W801/W806) — определяет лимит файла, кадр стирания и LED-таблицу. */
@@ -125,13 +129,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
 
     private val flashBuf = StringBuilder()
 
+    // Prevent duplicate permission requests while USB is being re-enumerated.
+    private val autoConnectPending = AtomicBoolean(false)
+    @Volatile private var userDisconnected = false
+
     init {
-        serial.listener = this
+        connectionManager.acquireClient()
+        serial.addListener(this)
         serial.rtsInverted = invertRts
     }
 
     override fun onCleared() {
-        serial.disconnect()
+        // The service (if active) keeps its own manager client reference.
+        serial.removeListener(this)
+        connectionManager.releaseClient()
     }
 
     // ------------------------------------------------------------ настройки
@@ -144,7 +155,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     fun setMonitorBaud(baud: Int) {
         monitorBaud = baud
         prefs.edit().putInt("monitor_baud", baud).apply()
-        if (serial.port != null && flashJob?.isActive != true && dumpJob?.isActive != true) {
+        if (serial.port != null && flashJob?.isActive != true && dumpJob?.isActive != true && connectionManager.currentOperation() == null) {
             viewModelScope.launch(Dispatchers.IO) {
                 try {
                     serial.setBaud(baud)
@@ -191,23 +202,80 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
 
     // ------------------------------------------------------------ устройства
 
-    fun refreshDevices() {
+    /**
+     * Refresh the USB device list. When autoReconnect is requested, reconnect
+     * only to the VID/PID pair explicitly selected by the user before.
+     * A few short retries cover Android's delayed USB re-enumeration after
+     * changing the phone's USB mode.
+     */
+    fun refreshDevices(autoReconnect: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
-            val items = (try {
-                serial.listDrivers()
-            } catch (_: Exception) {
-                emptyList()
-            }).map { DeviceItem(it, serial.deviceName(it.device)) }
+            var items: List<DeviceItem> = emptyList()
+            for (attempt in 0..3) {
+                items = (try {
+                    serial.listDrivers()
+                } catch (_: Exception) {
+                    emptyList()
+                }).map { DeviceItem(it, serial.deviceName(it.device)) }
+
+                if (items.isNotEmpty() || !autoReconnect || attempt == 3) break
+                delay(250)
+            }
             devices.postValue(items)
+            if (autoReconnect) tryAutoReconnect(items)
         }
     }
 
-    fun connect(item: DeviceItem) {
+    /** Called for Android's USB_DEVICE_ATTACHED activity intent. */
+    fun handleUsbDeviceAttached() {
+        userDisconnected = false
+        refreshDevices(autoReconnect = true)
+    }
+
+    private fun tryAutoReconnect(items: List<DeviceItem>) {
+        if (userDisconnected || serial.port != null ||
+            serialState.value is SerialConnection.State.Connecting ||
+            connectionManager.currentOperation() != null
+        ) return
+
+        val vendorId = prefs.getInt("last_usb_vendor_id", -1)
+        val productId = prefs.getInt("last_usb_product_id", -1)
+        if (vendorId < 0 || productId < 0) return
+
+        val item = items.firstOrNull {
+            it.driver.device.vendorId == vendorId &&
+                it.driver.device.productId == productId
+        } ?: return
+
+        if (!autoConnectPending.compareAndSet(false, true)) return
         serial.rtsInverted = invertRts
         serial.requestConnect(item.driver, monitorBaud)
     }
 
-    fun disconnect() = serial.disconnect()
+    fun connect(item: DeviceItem) {
+        if (connectionManager.currentOperation() != null) {
+            userMessage.value = "Порт занят операцией: ${connectionManager.currentOperation()}"
+            return
+        }
+        userDisconnected = false
+        prefs.edit()
+            .putInt("last_usb_vendor_id", item.driver.device.vendorId)
+            .putInt("last_usb_product_id", item.driver.device.productId)
+            .apply()
+        autoConnectPending.set(true)
+        serial.rtsInverted = invertRts
+        serial.requestConnect(item.driver, monitorBaud)
+    }
+
+    fun disconnect() {
+        if (connectionManager.currentOperation() != null) {
+            userMessage.value = "Нельзя отключить порт во время операции: ${connectionManager.currentOperation()}"
+            return
+        }
+        userDisconnected = true
+        autoConnectPending.set(false)
+        serial.disconnect()
+    }
 
     // ------------------------------------------------------------ файл прошивки
 
@@ -564,6 +632,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     }
 
     private fun startEngine(action: suspend (FlashEngine) -> Unit) {
+        val operationOwner = "app-view-model:flash"
+        if (!connectionManager.tryAcquireOperation(operationOwner)) {
+            userMessage.value = "Порт занят другой операцией: ${connectionManager.currentOperation()}"
+            return
+        }
         flashRunning.value = true
         flashJob = viewModelScope.launch(Dispatchers.IO) {
             val engine = FlashEngine(serial, ::logFlash) { p -> flashProgress.postValue(p) }
@@ -591,6 +664,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
                 }
                 flashRunning.postValue(false)
             }
+        }.also { job ->
+            // Completion callback also runs if the ViewModel scope was already
+            // cancelled before the coroutine body could enter its try/finally.
+            job.invokeOnCompletion { connectionManager.releaseOperation(operationOwner) }
         }
     }
 
@@ -611,8 +688,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             return
         }
         if (dumpJob?.isActive == true) return
+        val operationOwner = "app-view-model:dump"
+        if (!connectionManager.tryAcquireOperation(operationOwner)) {
+            userMessage.value = "Порт занят другой операцией: ${connectionManager.currentOperation()}"
+            return
+        }
         val resolver = getApplication<Application>().contentResolver
         val expectedFlashBytes = board.value?.flashBytes
+        dumpProgress.value = null
         dumpRunning.value = true
         dumpJob = viewModelScope.launch(Dispatchers.IO) {
             val engine = DumpEngine(
@@ -642,6 +725,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             } finally {
                 dumpRunning.postValue(false)
             }
+        }.also { job ->
+            job.invokeOnCompletion { connectionManager.releaseOperation(operationOwner) }
         }
     }
 
@@ -663,8 +748,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             userMessage.value = "Порт не подключён"
             return
         }
-        if (dumpJob?.isActive == true) {
-            userMessage.value = "Идёт приём дампа — отправка текста временно недоступна"
+        if (connectionManager.currentOperation() != null) {
+            userMessage.value = "Порт занят операцией: ${connectionManager.currentOperation()}"
             return
         }
         val payload = (text + ending).toByteArray(Charsets.UTF_8)
@@ -683,6 +768,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
             userMessage.value = "Порт не подключён"
             return
         }
+        if (connectionManager.currentOperation() != null) {
+            userMessage.value = "Сброс недоступен во время операции: ${connectionManager.currentOperation()}"
+            return
+        }
         viewModelScope.launch(Dispatchers.IO) {
             serial.setRts(true)
             delay(60)
@@ -692,6 +781,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     }
 
     fun setRtsHold(hold: Boolean) {
+        if (connectionManager.currentOperation() != null) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 serial.setRts(hold)
@@ -723,6 +813,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
 
     override fun onSerialStateChanged(state: SerialConnection.State) {
         serialState.postValue(state)
+        if (state is SerialConnection.State.Connected ||
+            state == SerialConnection.State.Disconnected
+        ) {
+            autoConnectPending.set(false)
+        }
+        if (state == SerialConnection.State.Disconnected) {
+            // Refresh the list after detach; reconnect is triggered by the
+            // subsequent USB attach intent or Activity resume.
+            refreshDevices()
+        }
     }
 
     override fun onSerialError(message: String) {

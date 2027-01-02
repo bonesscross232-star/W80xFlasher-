@@ -1,5 +1,6 @@
 # Ручная пересборка прошивок из исходников на официальном WM IoT SDK v2.4-rc:
-# read_flash_test (тест чтения Flash / WDMP-дамп) и w80x_blinky (демо-мигалка,
+# read_flash_test (чтение Flash / WDMP), w80x_blinky (демо-мигалка),
+# uart_link_test (независимая диагностика USB-UART),
 # та же самая, что встроена в APK — там её собирает workflow build-apk.yml).
 # Этот workflow — по требованию: отдельный чип, проверка сборки, артефакты.
 # Экшены — на Node 24 (checkout@v7, setup-python@v7, upload-artifact@v7).
@@ -16,6 +17,7 @@ on:
         options:
           - w80x_blinky
           - read_flash_test
+          - uart_link_test
       soc:
         description: "Целевая микросхема"
         required: true
@@ -28,27 +30,29 @@ on:
   push:
     branches:
       - fix/github-build
+      - feature/uart-link-stress-test
     paths:
       - "firmware/read_flash_test/**"
       - "firmware/w80x_blinky/**"
+      - "firmware/uart_link_test/**"
       - ".github/workflows/build-firmware.yml"
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-firmware-${{ github.ref }}-${{ inputs.project || 'w80x_blinky' }}-${{ inputs.soc || 'w800' }}
+  group: build-firmware-${{ github.ref }}-${{ inputs.project || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'uart_link_test' || 'w80x_blinky') }}-${{ inputs.soc || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'w801s' || 'w800') }}
   cancel-in-progress: true
 
 jobs:
   build:
-    name: "${{ inputs.project || 'w80x_blinky' }} / ${{ inputs.soc || 'w800' }}"
+    name: "${{ inputs.project || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'uart_link_test' || 'w80x_blinky') }} / ${{ inputs.soc || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'w801s' || 'w800') }}"
     runs-on: ubuntu-22.04
     env:
-      SOC: ${{ inputs.soc || 'w800' }}
-      PROJECT: ${{ inputs.project || 'w80x_blinky' }}
+      SOC: ${{ inputs.soc || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'w801s' || 'w800') }}
+      PROJECT: ${{ inputs.project || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'uart_link_test' || 'w80x_blinky') }}
       SDK_PATH: ${{ github.workspace }}/wm_iot_sdk
-      PROJECT_PATH: ${{ github.workspace }}/firmware/${{ inputs.project || 'w80x_blinky' }}
+      PROJECT_PATH: ${{ github.workspace }}/firmware/${{ inputs.project || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'uart_link_test' || 'w80x_blinky') }}
       DIST_PATH: ${{ github.workspace }}/firmware-dist
 
     steps:
@@ -136,7 +140,8 @@ jobs:
             read_flash_test/w800) BOARD="W801" ;;
             read_flash_test/w801s) BOARD="W801S" ;;
             read_flash_test/w806) BOARD="W806" ;;
-            *) echo "Неизвестная цель: $PROJECT/$SOC"; exit 1 ;;
+            uart_link_test/w801s) BOARD="W801" ;;
+            *) echo "Неизвестная или пока не поддерживаемая цель: $PROJECT/$SOC"; exit 1 ;;
           esac
 
           mkdir -p "$DIST_PATH"
@@ -145,6 +150,23 @@ jobs:
           cp "$PROJECT_PATH/build/${PROJECT}.bin"  "$DIST_PATH/$PROJECT-$BOARD.bin" 2>/dev/null || true
           cp "$PROJECT_PATH/build/bootloader/bootloader.img" "$DIST_PATH/bootloader-Secboot-Va.2.img" 2>/dev/null || true
           cp "$PROJECT_PATH/build/partition_table/partition_table.img" "$DIST_PATH/partition-table-$BOARD.img" 2>/dev/null || true
+
+          # Keep the unstripped ELF for addr2line crash-PC decoding.
+          # The UART test firmware's panic output references ./build/uart_link_test.elf.
+          if [ "$PROJECT" = "uart_link_test" ]; then
+            ELF_FILE="$PROJECT_PATH/build/${PROJECT}.elf"
+            if [ ! -s "$ELF_FILE" ]; then
+              echo "Не найден ELF-файл для диагностики: $ELF_FILE"
+              find "$PROJECT_PATH/build" -maxdepth 3 -type f \( -name '*.elf' -o -name '*.map' \) -print
+              exit 1
+            fi
+            cp "$ELF_FILE" "$DIST_PATH/$PROJECT-$BOARD.elf"
+
+            # Linker map is useful when resolving addresses and inspecting memory layout.
+            while IFS= read -r -d '' MAP_FILE; do
+              cp "$MAP_FILE" "$DIST_PATH/"
+            done < <(find "$PROJECT_PATH/build" -type f -name '*.map' -print0)
+          fi
 
           SIZE="$(stat -c '%s' "$DIST_PATH/$PROJECT-$BOARD.fls")"
           SHA256="$(sha256sum "$DIST_PATH/$PROJECT-$BOARD.fls" | awk '{print $1}')"
@@ -163,7 +185,7 @@ jobs:
       - name: Загрузить готовую прошивку
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ inputs.project || 'w80x_blinky' }}-${{ inputs.soc || 'w800' }}-${{ github.run_number }}
+          name: ${{ inputs.project || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'uart_link_test' || 'w80x_blinky') }}-${{ inputs.soc || (github.ref == 'refs/heads/feature/uart-link-stress-test' && 'w801s' || 'w800') }}-${{ github.run_number }}
           path: firmware-dist/*
           if-no-files-found: error
           retention-days: 30
