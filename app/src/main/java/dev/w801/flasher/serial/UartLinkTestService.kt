@@ -144,7 +144,7 @@ class UartLinkTestService : Service(), UartLinkTestEngine.Listener {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_data_usb)
+            .setSmallIcon(dev.w801.flasher.R.mipmap.ic_launcher)
             .setContentTitle("W80xFlasher · UART-тест")
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
