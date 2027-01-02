@@ -103,7 +103,13 @@ class UartLinkTestEngine(context: Context) {
         var resultSeen = false
         val events = StringBuilder()
         fun log(line: String) {
-            if (events.length < MAX_REPORT_CHARS) events.append(line).append('\n')
+            if (events.length < MAX_REPORT_CHARS) {
+                val epochMs = System.currentTimeMillis()
+                val elapsedMs = epochMs - began
+                events.append("EVENT epoch_ms=").append(epochMs)
+                    .append(" elapsed_ms=").append(elapsedMs)
+                    .append(' ').append(line).append('\n')
+            }
         }
         fun progress(phase: String, text: String) {
             try {
@@ -241,7 +247,7 @@ class UartLinkTestEngine(context: Context) {
             val elapsed = System.currentTimeMillis() - began
             val crcErrors = parser.badHeaders + parser.badPayloads
             val payloadBytesPerSecond = payloadRate(firstDataAtMs, payloadBytesReceived)
-            log("SUMMARY success=$success canceled=$canceled elapsed_ms=$elapsed rx_bytes=$bytesReceived payload_bytes=$payloadBytesReceived payload_Bps=$payloadBytesPerSecond frames=$validFrames crc_errors=$crcErrors missing=$missing duplicates=$duplicates retries=$retries last_seq=$lastSequence")
+            log("SUMMARY success=$success canceled=$canceled elapsed_ms=$elapsed rx_bytes=$bytesReceived payload_bytes=$payloadBytesReceived payload_Bps=$payloadBytesPerSecond frames=$validFrames crc_errors=$crcErrors parser_bad_headers=${parser.badHeaders} parser_bad_payloads=${parser.badPayloads} parser_discarded_bytes=${parser.discardedBytes} missing=$missing duplicates=$duplicates retries=$retries last_seq=$lastSequence")
             boardCounters?.let { log("BOARD counters: $it") }
             if (!success && resultSeen && boardCounters == null) log("RESULT counter payload invalid (expected 36 bytes)")
             rawCapture.render().takeIf { it.isNotEmpty() }?.let { log(it) }
