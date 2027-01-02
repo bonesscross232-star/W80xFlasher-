@@ -104,6 +104,68 @@
         android:text="@string/dump_under_development"
         android:textAppearance="?attr/textAppearanceBodySmall" />
 
+    <!-- Фоновый тест связи UART -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingLeft="8dp"
+        android:paddingRight="8dp"
+        android:paddingTop="4dp"
+        android:paddingBottom="4dp">
+
+        <TextView
+            android:id="@+id/text_uart_test_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="UART-тест не запускался"
+            android:textAppearance="?attr/textAppearanceBodySmall"
+            android:maxLines="4"
+            android:ellipsize="end" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical">
+
+            <Button
+                android:id="@+id/btn_uart_test_start"
+                style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_weight="1"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:textSize="11sp"
+                android:text="Запустить UART-тест" />
+
+            <Button
+                android:id="@+id/btn_uart_test_stop"
+                style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="0dp"
+                android:layout_height="40dp"
+                android:layout_weight="1"
+                android:layout_marginStart="6dp"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:textSize="11sp"
+                android:text="Остановить"
+                android:visibility="gone" />
+
+            <Button
+                android:id="@+id/btn_uart_test_report"
+                style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="wrap_content"
+                android:layout_height="40dp"
+                android:layout_marginStart="6dp"
+                android:minWidth="0dp"
+                android:minHeight="0dp"
+                android:textSize="11sp"
+                android:text="Отчёт" />
+        </LinearLayout>
+    </LinearLayout>
+
     <!-- Терминал -->
     <ScrollView
         android:id="@+id/scroll_monitor"
