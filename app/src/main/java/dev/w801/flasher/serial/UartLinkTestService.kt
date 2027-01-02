@@ -49,6 +49,12 @@ class UartLinkTestService : Service(), UartLinkTestEngine.Listener {
     private fun startTest(startId: Int) {
         if (started) return
         started = true
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+            .remove("report")
+            .putString("state", "STARTING")
+            .putString("phase", "PREPARING")
+            .putString("message", "Подготовка UART-теста")
+            .apply()
         createNotificationChannel()
         ServiceCompat.startForeground(
             this,
