@@ -726,6 +726,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     }
 
     fun pulseReset() {
+        if (captureJob?.isActive == true || dumpJob?.isActive == true || flashJob?.isActive == true) {
+            userMessage.value = "Дождитесь окончания бинарной операции"
+            return
+        }
         if (serial.port == null) {
             userMessage.value = "Порт не подключён"
             return
@@ -739,6 +743,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app), SerialConnection.L
     }
 
     fun setRtsHold(hold: Boolean) {
+        if (captureJob?.isActive == true || dumpJob?.isActive == true || flashJob?.isActive == true) return
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 serial.setRts(hold)
