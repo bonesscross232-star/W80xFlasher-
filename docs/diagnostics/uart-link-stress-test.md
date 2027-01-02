@@ -1,6 +1,6 @@
 # CH34x UART Link Stress Test — protocol v0.1
 
-Status: first implementation in progress. The W801 board firmware builds successfully; Android LNK1 codec/parser and a UI-independent conservative test-engine scaffold are committed. The engine is not yet wired to a Foreground Service or UI, so screen-off/background operation is NOT implemented or accepted. Hardware protocol validation is still pending.
+Status: Android LNK1 codec/parser and a UI-independent conservative test engine are implemented on `feature/uart-link-stress-test`; the Release APK and W801/W806 firmware build in CI. The engine now records detailed parser CRC diagnostics, preserves the first parser error observed in each USB read, and reserves report space for the final summary and bounded RAW HEX capture. It is not yet wired to a Foreground Service or UI, so screen-off/background operation is NOT implemented or accepted. Hardware protocol validation is still pending.
 
 ## Goal
 
@@ -92,7 +92,7 @@ The implementation must version this payload length explicitly and reject unknow
 
 ## Current implementation boundary
 
-- Implemented: LNK1 frame encoder, incremental byte-stream parser, header/payload CRC validation, deterministic payload validation, conservative START/ACK/NAK exchange, RESULT counter decoding, and a bounded text event report.
+- Implemented: LNK1 frame encoder, incremental byte-stream parser, header/payload CRC validation with expected/actual CRC details, deterministic payload validation, conservative START/ACK/NAK exchange, RESULT counter decoding, timestamped event logging, and bounded RAW HEX capture around the first failure. The report reserves space for final counters and RAW HEX so a full event log cannot silently discard the failure evidence.
 - Not implemented yet: Android Foreground Service, notification Stop action, partial WakeLock ownership, persisted partial reports, Activity/ViewModel controls, screen-off/background acceptance, Android -> board bulk-data phase, full duplex, and adaptive profile progression.
 - The current engine pauses the monitor reader and owns the shared operation slot while it runs. It is a first integration scaffold, not yet a user-accessible or background-safe feature.
 
