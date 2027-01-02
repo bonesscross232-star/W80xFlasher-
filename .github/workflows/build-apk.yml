@@ -23,7 +23,7 @@ name: Build APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, diag/usb-rx-capture ]
   pull_request:
   workflow_dispatch:
 
