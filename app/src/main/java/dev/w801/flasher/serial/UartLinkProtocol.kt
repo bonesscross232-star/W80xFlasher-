@@ -75,19 +75,19 @@ object UartLinkProtocol {
 
                 val version = u8(data, 4)
                 val type = Type.fromId(u8(data, 5))
-                val flags = u16(data, 6).toInt()
+                val flags = u16(data, 6)
                 val testId = u32(data, 8)
                 val sequence = u32(data, 12)
                 val length = u16(data, 16)
                 val expectedHeaderCrc = u16(data, 18)
                 if (version != VERSION || type == null || flags != 0 ||
-                    length > MAX_PAYLOAD.toLong() || crc16(data, 0, 18) != expectedHeaderCrc) {
+                    length > MAX_PAYLOAD || crc16(data, 0, 18) != expectedHeaderCrc) {
                     badHeaders++
                     replace(data.copyOfRange(1, data.size))
                     discardedBytes++
                     continue
                 }
-                val total = HEADER_SIZE + length.toInt()
+                val total = HEADER_SIZE + length
                 if (data.size < total) break
                 val payload = data.copyOfRange(HEADER_SIZE, total)
                 val expectedPayloadCrc = u32(data, 20)
@@ -180,8 +180,8 @@ object UartLinkProtocol {
     }
 
     fun u8(data: ByteArray, offset: Int) = data[offset].toInt() and 0xFF
-    fun u16(data: ByteArray, offset: Int) =
-        (u8(data, offset) or (u8(data, offset + 1) shl 8)).toLong()
+    fun u16(data: ByteArray, offset: Int): Int =
+        u8(data, offset) or (u8(data, offset + 1) shl 8)
     fun u32(data: ByteArray, offset: Int): Long =
         (u8(data, offset).toLong() or
             (u8(data, offset + 1).toLong() shl 8) or
