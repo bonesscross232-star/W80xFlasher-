@@ -138,7 +138,11 @@ class PortReader(
         pos = 0
         len = port.read(buf, timeoutMs)
         if (len <= 0) return null
-        return buf.copyOf(len).also { pos = 0; len = 0 }
+        val chunk = buf.copyOf(len)
+        onRead?.invoke(chunk, len)
+        pos = 0
+        len = 0
+        return chunk
     }
     override fun readByte(timeoutMs: Int): Int {
         if (threaded) {
