@@ -57,6 +57,7 @@ class UartLinkTestEngine(context: Context) {
     private val manager = SerialConnectionManager.get(context.applicationContext)
     private val serial = manager.serial
     private val cancelRequested = AtomicBoolean(false)
+    private val rawCapture = RawCapture()
     @Volatile private var worker: Thread? = null
     @Volatile private var listener: Listener? = null
 
@@ -69,6 +70,7 @@ class UartLinkTestEngine(context: Context) {
         }
         this.listener = listener
         cancelRequested.set(false)
+        rawCapture.reset()
         worker = thread(name = "w80x-uart-link-test", priority = Thread.NORM_PRIORITY + 1) {
             execute()
         }
@@ -151,6 +153,8 @@ class UartLinkTestEngine(context: Context) {
             while (!cancelRequested.get() && System.currentTimeMillis() < deadline) {
                 val frame = readNext(reader, parser, frames, 250) { bytesReceived += it } ?: continue
                 if (frame.testId != testId) {
+                    val detail = "Unexpected test_id=0x${frame.testId.toString(16)}"
+                    rawCapture.markFailure(detail)
                     log("IGNORED frame with unexpected test_id=0x${frame.testId.toString(16)}")
                     continue
                 }
@@ -160,6 +164,7 @@ class UartLinkTestEngine(context: Context) {
                         val patternOk = frame.payload.contentEquals(expected)
                         val isDuplicate = lastSequence > 0L && frame.sequence <= lastSequence
                         if (!patternOk || frame.payload.size != 16) {
+                            rawCapture.markFailure("DATA validation failed seq=${frame.sequence} len=${frame.payload.size} patternOk=$patternOk")
                             serial.write(UartLinkProtocol.encode(UartLinkProtocol.Frame(
                                 UartLinkProtocol.Type.NAK, 0, testId, frame.sequence,
                                 UartLinkProtocol.sequencePayload(frame.sequence)
@@ -195,6 +200,7 @@ class UartLinkTestEngine(context: Context) {
                     }
                     UartLinkProtocol.Type.ERROR -> {
                         val code = if (frame.payload.size >= 4) UartLinkProtocol.u32(frame.payload, 0) else -1
+                        rawCapture.markFailure("Board ERROR code=$code seq=${frame.sequence}")
                         throw IOException("Ошибка платы ERROR code=$code seq=${frame.sequence}")
                     }
                     else -> log("Unexpected frame ${frame.type} seq=${frame.sequence}")
@@ -223,6 +229,7 @@ class UartLinkTestEngine(context: Context) {
         } catch (e: Exception) {
             canceled = cancelRequested.get()
             message = if (canceled) "Тест остановлен пользователем" else (e.message ?: e.javaClass.simpleName)
+            if (!canceled) rawCapture.markFailure(message)
             log("ERROR: $message")
         } finally {
             try { reader?.close() } catch (_: Exception) {}
@@ -237,6 +244,7 @@ class UartLinkTestEngine(context: Context) {
             log("SUMMARY success=$success canceled=$canceled elapsed_ms=$elapsed rx_bytes=$bytesReceived payload_bytes=$payloadBytesReceived payload_Bps=$payloadBytesPerSecond frames=$validFrames crc_errors=$crcErrors missing=$missing duplicates=$duplicates retries=$retries last_seq=$lastSequence")
             boardCounters?.let { log("BOARD counters: $it") }
             if (!success && resultSeen && boardCounters == null) log("RESULT counter payload invalid (expected 36 bytes)")
+            rawCapture.render().takeIf { it.isNotEmpty() }?.let { log(it) }
             val result = Result(
                 success, canceled, message, testId, elapsed, bytesReceived,
                 payloadBytesReceived, payloadBytesPerSecond, validFrames,
@@ -290,7 +298,13 @@ class UartLinkTestEngine(context: Context) {
         if (frames.isNotEmpty()) return frames.removeFirst()
         val chunk = reader.readChunk(timeoutMs) ?: return null
         if (chunk.isEmpty()) return null
+        rawCapture.append(chunk)
+        val badBefore = parser.badHeaders + parser.badPayloads
         val parsed = parser.feed(chunk)
+        val badAfter = parser.badHeaders + parser.badPayloads
+        if (badAfter > badBefore) {
+            rawCapture.markFailure("LNK1 parser rejected input: badHeaders=${parser.badHeaders} badPayloads=${parser.badPayloads}")
+        }
         onBytes(chunk.size.toLong())
         frames.addAll(parsed)
         return if (frames.isEmpty()) null else frames.removeFirst()
@@ -300,6 +314,68 @@ class UartLinkTestEngine(context: Context) {
         if (firstDataAtMs <= 0L || payloadBytes <= 0L) return 0L
         val elapsedMs = (System.currentTimeMillis() - firstDataAtMs).coerceAtLeast(1L)
         return payloadBytes * 1000L / elapsedMs
+    }
+
+    private class RawCapture(
+        private val ringCapacity: Int = 4096,
+        private val beforeBytes: Int = 256,
+        private val afterBytes: Int = 256
+    ) {
+        private val ring = java.util.ArrayDeque<Byte>()
+        private val snapshot = ArrayList<Byte>(beforeBytes + afterBytes)
+        private var failureReason: String? = null
+        private var remainingAfter = 0
+
+        @Synchronized
+        fun reset() {
+            ring.clear()
+            snapshot.clear()
+            failureReason = null
+            remainingAfter = 0
+        }
+
+        @Synchronized
+        fun append(bytes: ByteArray) {
+            for (byte in bytes) {
+                ring.addLast(byte)
+                if (ring.size > ringCapacity) ring.removeFirst()
+                if (failureReason != null && remainingAfter > 0) {
+                    snapshot.add(byte)
+                    remainingAfter--
+                }
+            }
+        }
+
+        @Synchronized
+        fun markFailure(reason: String) {
+            if (failureReason != null) return
+            failureReason = reason
+            val start = (ring.size - beforeBytes).coerceAtLeast(0)
+            ring.forEachIndexed { index, byte ->
+                if (index >= start) snapshot.add(byte)
+            }
+            remainingAfter = afterBytes
+        }
+
+        @Synchronized
+        fun render(): String {
+            val reason = failureReason ?: return ""
+            val out = StringBuilder()
+            out.append("RAW_HEX first_failure=\"")
+                .append(reason.replace("\\", "\\\\").replace("\"", "'"))
+                .append("\" captured_bytes=").append(snapshot.size).append('\n')
+            snapshot.forEachIndexed { index, byte ->
+                if (index % 16 == 0) {
+                    if (index > 0) out.append('\n')
+                    out.append(String.format("%04X: ", index))
+                } else {
+                    out.append(' ')
+                }
+                out.append(String.format("%02X", byte.toInt() and 0xFF))
+            }
+            out.append('\n')
+            return out.toString()
+        }
     }
 
     companion object {
