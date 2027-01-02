@@ -1,5 +1,6 @@
 package dev.w801.flasher
 
+import android.content.SharedPreferences
 import android.os.Bundle
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -18,6 +19,7 @@ import dev.w801.flasher.serial.DumpEngine
 import dev.w801.flasher.serial.FlashEngine
 import dev.w801.flasher.serial.SerialConnection
 import dev.w801.flasher.serial.W80xProtocol
+import dev.w801.flasher.serial.UartLinkTestService
 
 class MainActivity : AppCompatActivity() {
 
@@ -29,6 +31,14 @@ class MainActivity : AppCompatActivity() {
     private val model: AppViewModel by viewModels()
 
     private var selectedDeviceId: Int = -1
+
+    private val uartTestPrefs by lazy {
+        getSharedPreferences("uart_link_test", MODE_PRIVATE)
+    }
+    private val uartTestPrefsListener =
+        SharedPreferences.OnSharedPreferenceChangeListener { _, _ ->
+            if (::binding.isInitialized) renderUartTestState()
+        }
 
     private val filePicker = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -66,8 +76,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        uartTestPrefs.registerOnSharedPreferenceChangeListener(uartTestPrefsListener)
+        renderUartTestState()
         // Also retry after returning from Android's USB mode/permission UI.
         model.refreshDevices(autoReconnect = true)
+    }
+
+    override fun onPause() {
+        uartTestPrefs.unregisterOnSharedPreferenceChangeListener(uartTestPrefsListener)
+        super.onPause()
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
@@ -380,6 +397,23 @@ class MainActivity : AppCompatActivity() {
         card.btnRtsReset.setOnClickListener { model.pulseReset() }
         card.switchRts.setOnCheckedChangeListener { _, checked -> model.setRtsHold(checked) }
 
+        card.btnUartTestStart.setOnClickListener {
+            if (model.serial.port == null) {
+                model.userMessage.value = "Сначала подключитесь к плате"
+                return@setOnClickListener
+            }
+            try {
+                UartLinkTestService.start(this)
+                renderUartTestState()
+            } catch (e: Exception) {
+                model.userMessage.value = "Не удалось запустить UART-тест: ${e.message ?: e.javaClass.simpleName}"
+            }
+        }
+        card.btnUartTestStop.setOnClickListener {
+            UartLinkTestService.stop(this)
+        }
+        card.btnUartTestReport.setOnClickListener { showUartTestReport() }
+
         card.btnDump.setOnClickListener {
             if (model.serial.port == null) {
                 model.userMessage.value = "Сначала подключитесь к плате"
@@ -395,6 +429,76 @@ class MainActivity : AppCompatActivity() {
             if (model.dumpRunning.value == true) model.cancelDump()
             else model.dismissDumpResult()
         }
+    }
+
+    private fun renderUartTestState() {
+        if (!::binding.isInitialized) return
+        val card = binding.screenMonitor
+        val state = uartTestPrefs.getString("state", "IDLE") ?: "IDLE"
+        val phase = uartTestPrefs.getString("phase", "") ?: ""
+        val message = uartTestPrefs.getString("message", "") ?: ""
+        val elapsed = uartTestPrefs.getLong("elapsed_ms", 0L)
+        val rxBytes = uartTestPrefs.getLong("rx_bytes", 0L)
+        val payloadBytes = uartTestPrefs.getLong("payload_bytes", 0L)
+        val frames = uartTestPrefs.getLong("frames", 0L)
+        val crcErrors = uartTestPrefs.getLong("crc_errors", 0L)
+        val missing = uartTestPrefs.getLong("missing", 0L)
+        val duplicates = uartTestPrefs.getLong("duplicates", 0L)
+        val report = uartTestPrefs.getString("report", "") ?: ""
+
+        val stateLabel = when (state) {
+            "RUNNING" -> "Выполняется"
+            "DONE" -> "Завершён успешно"
+            "FAILED" -> "Ошибка"
+            "CANCELED" -> "Остановлен"
+            else -> "Не запускался"
+        }
+        val details = if (state == "IDLE") {
+            stateLabel
+        } else {
+            buildString {
+                append(stateLabel)
+                if (phase.isNotBlank()) append(" · ").append(phase)
+                append("\\nВремя: ").append(elapsed / 1000).append(" с")
+                append(" · RX: ").append(rxBytes).append(" Б")
+                append(" · Данные: ").append(payloadBytes).append(" Б")
+                append("\\nКадры: ").append(frames)
+                append(" · CRC: ").append(crcErrors)
+                append(" · Потери: ").append(missing)
+                append(" · Дубли: ").append(duplicates)
+                if (message.isNotBlank()) append("\\n").append(message)
+            }
+        }
+        card.textUartTestStatus.text = details
+        val running = state == "RUNNING"
+        card.btnUartTestStart.isVisible = !running
+        card.btnUartTestStop.isVisible = running
+        card.btnUartTestReport.isEnabled = report.isNotBlank()
+        val operationBusy = model.activeOperation.value != null
+        card.btnUartTestStart.isEnabled = model.serial.port != null && !operationBusy
+    }
+
+    private fun showUartTestReport() {
+        val report = uartTestPrefs.getString("report", "").orEmpty()
+        if (report.isBlank()) {
+            model.userMessage.value = "Отчёт UART-теста пока отсутствует"
+            return
+        }
+        val reportView = TextView(this).apply {
+            text = report
+            textSize = 12f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(24, 8, 24, 8)
+        }
+        val scroll = android.widget.ScrollView(this).apply {
+            addView(reportView)
+        }
+        android.app.AlertDialog.Builder(this)
+            .setTitle("Отчёт UART-теста")
+            .setView(scroll)
+            .setPositiveButton("Закрыть", null)
+            .show()
     }
 
     private fun sendFromEditor() {
@@ -677,6 +781,7 @@ class MainActivity : AppCompatActivity() {
         // Clearing the terminal during a port-owning operation can erase
         // useful diagnostics. Keep Dump Cancel enabled so the user can stop it.
         mon.btnClear.isEnabled = !busy
+        renderUartTestState()
     }
 
     // ------------------------------------------------------------------ вспомогательное
