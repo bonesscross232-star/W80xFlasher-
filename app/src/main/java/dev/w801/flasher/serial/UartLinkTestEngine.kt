@@ -92,6 +92,7 @@ class UartLinkTestEngine(context: Context) {
         var lastSequence = 0L
         var retries = 0L
         var boardCounters: UartLinkProtocol.Counters? = null
+        var resultSeen = false
         val events = StringBuilder()
         fun log(line: String) {
             if (events.length < MAX_REPORT_CHARS) events.append(line).append('\n')
@@ -140,7 +141,6 @@ class UartLinkTestEngine(context: Context) {
             progress("RUNNING", "Приём и проверка данных W801 → Android")
 
             val deadline = System.currentTimeMillis() + 16_000
-            var resultSeen = false
             while (!cancelRequested.get() && System.currentTimeMillis() < deadline) {
                 val frame = readNext(reader, parser, frames, 250) { bytesReceived += it } ?: continue
                 if (frame.testId != testId) {
