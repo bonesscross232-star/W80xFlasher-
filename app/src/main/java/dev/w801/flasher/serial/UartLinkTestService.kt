@@ -36,8 +36,13 @@ class UartLinkTestService : Service(), UartLinkTestEngine.Listener {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                engine?.stop()
-                if (engine == null) stopSelf(startId)
+                val activeEngine = engine
+                if (activeEngine != null) {
+                    activeEngine.stop()
+                } else {
+                    saveState("CANCELED", "Тест остановлен до начала обмена")
+                    stopSelf(startId)
+                }
                 return START_NOT_STICKY
             }
             ACTION_START, null -> startTest(startId)
