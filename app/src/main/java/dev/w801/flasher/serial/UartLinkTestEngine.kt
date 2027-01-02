@@ -135,7 +135,7 @@ class UartLinkTestEngine(context: Context) {
             Thread.sleep(120)
             serial.setRts(false)
             progress("WAIT_HELLO", "Сброс платы, ожидание LNK1 HELLO")
-            val hello = awaitFrame(reader, parser, frames, 8_000, began) { bytesReceived += it }
+            val hello = awaitFrame(reader, parser, frames, 8_000, began, ::log) { bytesReceived += it }
                 ?: throw IOException("Не получен HELLO от платы за 8 секунд")
             if (hello.type != UartLinkProtocol.Type.HELLO || hello.payload.isNotEmpty()) {
                 throw IOException("Неожиданный первый кадр: ${hello.type}")
@@ -147,7 +147,7 @@ class UartLinkTestEngine(context: Context) {
             )
             serial.write(UartLinkProtocol.encode(start))
             progress("WAIT_STARTED", "Профиль отправлен, ожидание подтверждения")
-            val started = awaitMatching(reader, parser, frames, 3_000, began, testId) { bytesReceived += it }
+            val started = awaitMatching(reader, parser, frames, 3_000, began, testId, ::log) { bytesReceived += it }
             if (started.type != UartLinkProtocol.Type.STARTED ||
                 !started.payload.contentEquals(UartLinkProtocol.startPayload())) {
                 throw IOException("Плата не подтвердила параметры теста (STARTED)")
@@ -157,7 +157,7 @@ class UartLinkTestEngine(context: Context) {
 
             val deadline = System.currentTimeMillis() + 16_000
             while (!cancelRequested.get() && System.currentTimeMillis() < deadline) {
-                val frame = readNext(reader, parser, frames, 250) { bytesReceived += it } ?: continue
+                val frame = readNext(reader, parser, frames, 250, ::log) { bytesReceived += it } ?: continue
                 if (frame.testId != testId) {
                     val detail = "Unexpected test_id=0x${frame.testId.toString(16)}"
                     rawCapture.markFailure(detail)
@@ -268,11 +268,12 @@ class UartLinkTestEngine(context: Context) {
         frames: ArrayDeque<UartLinkProtocol.Frame>,
         timeoutMs: Long,
         began: Long,
+        log: (String) -> Unit,
         onBytes: (Long) -> Unit
     ): UartLinkProtocol.Frame? {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!cancelRequested.get() && System.currentTimeMillis() < deadline) {
-            readNext(reader, parser, frames, 100, onBytes)?.let { return it }
+            readNext(reader, parser, frames, 100, log, onBytes)?.let { return it }
         }
         return null
     }
@@ -284,11 +285,12 @@ class UartLinkTestEngine(context: Context) {
         timeoutMs: Long,
         began: Long,
         testId: Long,
+        log: (String) -> Unit,
         onBytes: (Long) -> Unit
     ): UartLinkProtocol.Frame {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (!cancelRequested.get() && System.currentTimeMillis() < deadline) {
-            val frame = readNext(reader, parser, frames, 100, onBytes) ?: continue
+            val frame = readNext(reader, parser, frames, 100, log, onBytes) ?: continue
             if (frame.testId == testId) return frame
         }
         throw IOException("Тайм-аут ожидания STARTED")
@@ -299,6 +301,7 @@ class UartLinkTestEngine(context: Context) {
         parser: UartLinkProtocol.Parser,
         frames: ArrayDeque<UartLinkProtocol.Frame>,
         timeoutMs: Int,
+        log: (String) -> Unit,
         onBytes: (Long) -> Unit
     ): UartLinkProtocol.Frame? {
         if (frames.isNotEmpty()) return frames.removeFirst()
